@@ -1,0 +1,214 @@
+{
+  "repository": "Mixtral104/Mistral-5-Flash-422B-A24B-Unbound-MXFP4-MXFP8-1xB300",
+  "revision": "c90fa1a1876a1ae09dc42069829e08ba1ce8932d",
+  "files": {
+    "consolidated.safetensors.index.json": [
+      5081424,
+      "da2440bd5b24253acbb73ebe7889b10dd6ccf6942ad884f1777410a6728f81f5"
+    ],
+    "moe-L05.safetensors": [
+      2139315240,
+      "f78dd37fc4bdaba85252862c23514605f23964b6c107846be7b5be48a6450421"
+    ],
+    "moe-L07.safetensors": [
+      4385366624,
+      "ac57fb7400c679c7da33177c1bb9810cbc02ed88a10c4ead2d269551dc1bf276"
+    ],
+    "moe-L09.safetensors": [
+      5134050040,
+      "672483cd6e68160e427e013ccdce9f058fd88ea4333a594b2e95945001447aed"
+    ],
+    "moe-L12.safetensors": [
+      1604542304,
+      "26b0546f05b5555eb58bc0db62522bfa2b9b6f963028740e9817e72cd519fc91"
+    ],
+    "moe-L14.safetensors": [
+      4813187776,
+      "db62b429567f2ef3c0af883281aa933693f18b245606f36aff287c41a280972b"
+    ],
+    "moe-L16.safetensors": [
+      1497587352,
+      "16d76c73876370182576eb099a695a9b63cf00e16e5b876ed6dde57d92de995d"
+    ],
+    "moe-L19.safetensors": [
+      3529730408,
+      "70e76d05002c7f5b9925f945722d15c0e687e2af68ed4f4596bcdaf9bf1bbfe6"
+    ],
+    "moe-L21.safetensors": [
+      1925407544,
+      "d88aa2515698a3239286b32ce2b72527e5f22f6add7f7cb3a88e16264c0c0a71"
+    ],
+    "moe-L23.safetensors": [
+      3101911216,
+      "f18f8433d6a3275c5b7648457a3a4ede63adef06d0fb11bab2439e944d7db621"
+    ],
+    "moe-L26.safetensors": [
+      2781046800,
+      "eb3ec6fe5f9d5d5eaa839655a995a938c9137a778c3d37760c3c1a3f80bfa5e9"
+    ],
+    "moe-L28.safetensors": [
+      2567136648,
+      "8f2e5d303e1b9f964fea20d0220a013e818f33b437c2505cc8c2d444468df9b5"
+    ],
+    "moe-L30.safetensors": [
+      3529730408,
+      "cfa050f619a20e31c1f62cf7e27e7f5bbb110671cf4212ca72bb2e518ed09e84"
+    ],
+    "moe-L33.safetensors": [
+      5561871168,
+      "b933951ac1f5be9ab4b8fca9ed20efbae07c2b5fec2c8d2ea1bd5a3b2f8b3ca9"
+    ],
+    "moe-L35.safetensors": [
+      5561871168,
+      "41aae98d2c55c1de4cd81aa33ee27d640e8d42338d5e9baad87e300645d60cc0"
+    ],
+    "moe-L37.safetensors": [
+      5241006864,
+      "b16500a9993713dc01e507d18b9ae042d9171bdecdd876794329ef979281fe10"
+    ],
+    "moe-L40.safetensors": [
+      5882735464,
+      "71f02e75bed7e201915248b20df7b832e17b3ede49e4e5b92a4f67a643b85dc3"
+    ],
+    "moe-L42.safetensors": [
+      5989690232,
+      "39987db62dbd65d5f994a88fd0cc0559657291ad8b4e946d5d53aea1f62af3e6"
+    ],
+    "moe-L44.safetensors": [
+      5989690232,
+      "5e75893bf39cbf26fa0e06af4a1b7257bee5ea82d2e954f286b99ea60cf1ac7f"
+    ],
+    "moe-L47.safetensors": [
+      5989690232,
+      "ef4d3d5ef703400ebada7f10c1112e103ba96ebf46dbf344bd6ff295136fd551"
+    ],
+    "moe-L49.safetensors": [
+      5989690232,
+      "ba00cb75033ee90198b317f957e42bc14bc02467a979024cace9efa558c93905"
+    ],
+    "moe-L51.safetensors": [
+      5989690232,
+      "f793a0918f4f0f058214d86e2365cb126c07246f78d4d9ebb08286ff318b8f8e"
+    ],
+    "moe-L53.safetensors": [
+      5989690232,
+      "0d94ebdcf942064a8d7c82df111500df207615efe9cfa08a90cd4b447bccca59"
+    ],
+    "moe-L56.safetensors": [
+      5989690232,
+      "d8b17fe9abd5749c93062872db34e1e446ca6214ccbbd9041c83935e470f57d0"
+    ],
+    "moe-L58.safetensors": [
+      5989690232,
+      "7869e4e89548230538a4ec491b2b90d343059fb8fc1394dc7a4dbfe0e7cb733d"
+    ],
+    "moe-L60.safetensors": [
+      5989690232,
+      "6f6a4fc9edde58aeee6c4c1d38293833df7d9c25a046d69114019ab42f6bc0cf"
+    ],
+    "moe-L63.safetensors": [
+      5989690232,
+      "0fb92df32d39b6878e075a543c369f1a455e1a6e2e4921fac3a93f15a6693ae1"
+    ],
+    "moe-L65.safetensors": [
+      5989690232,
+      "ac367c287b574f09219b5d8761bf076dcb9be9c1b65bf4ed4694fb16e51b5e64"
+    ],
+    "moe-L67.safetensors": [
+      5989690232,
+      "a007b17628a3ab7cb1f27ebb7218ab820804a038efbe693b1099f7052f6e5416"
+    ],
+    "moe-L70.safetensors": [
+      5989690232,
+      "84ef78c39a26a107e66df393b0d825b7ef81bcd1aa1dabc99240aea3a51e6bd8"
+    ],
+    "moe-L72.safetensors": [
+      5989690232,
+      "da6c1d55ce494f33b708e400aa69610d313a5ac0f4aa5a27db62d02b20fd0aeb"
+    ],
+    "moe-L74.safetensors": [
+      5989690232,
+      "736d570a893afc369b04addc77d6a7c16d962f75e90b04393ba24f395e120a38"
+    ],
+    "moe-L77.safetensors": [
+      5989690232,
+      "67bc311317987284dcb9ef6cd1431e7af9701944de0705a7b41e4e1a539647f0"
+    ],
+    "moe-L79.safetensors": [
+      5989690232,
+      "223bffc94305262b6836fa9c881b68865e26e4436511ad94c2a7cf976b748256"
+    ],
+    "moe-L81.safetensors": [
+      5989690232,
+      "6c81785d6496ca19c83ee9d4c9e09214142a3071301659ae25a47983d5688c7b"
+    ],
+    "moe-L84.safetensors": [
+      5989690232,
+      "0e4d750181385feccea824350e731900e79ad4c04c057e50cda595f96b41b866"
+    ],
+    "moe-L86.safetensors": [
+      5989690232,
+      "80eb2dd8ba3e4e6f772000dd60ae6bd32d92ea2d2dd5aa6844e0c5360fa6f548"
+    ],
+    "nonrouted-01.safetensors": [
+      1489991172,
+      "01f212f25083429a3b102b6b25404c6f21e0b728638cda303535005d97f29530"
+    ],
+    "nonrouted-02.safetensors": [
+      1320516658,
+      "7306fa6d78ad08fbf0839d5d8ede8dfabb2f8dfa1a5c417f51fbd26c155891fa"
+    ],
+    "nonrouted-03.safetensors": [
+      1392982178,
+      "fc4869b545f7818ab26e6bb41456463e4a1c8ed1abd4f2adc52553dc1e32d7df"
+    ],
+    "nonrouted-04.safetensors": [
+      1107495200,
+      "cd4b88309127ba1e04860bae3208c852d7cce3a5fd22d6df91973be77df53872"
+    ],
+    "nonrouted-05.safetensors": [
+      1320516658,
+      "e8b9af580e7996f2f1e18b16a5f36d466f8f5ceb0050e9e1696f214ddeaf9dea"
+    ],
+    "nonrouted-06.safetensors": [
+      1014629488,
+      "ddb0437a6af805540db5e7b7ef6a2d1bac3812cbb587e691a923585c84821493"
+    ],
+    "nonrouted-07.safetensors": [
+      1107495184,
+      "fc20eddf3d375f7d7d3ad67822b33102618e554ff71f8b03b1b2c409b4aec862"
+    ],
+    "nonrouted-08.safetensors": [
+      1107495200,
+      "f55c5cf7c45452c4673a6487cd038c0bf43b0f8b79e503402d841228c99cac84"
+    ],
+    "nonrouted-09.safetensors": [
+      1200360872,
+      "ec3b075bcd48776051e8ea8eee65238e84b84d02901b7bdbd92311b14c0ac8c1"
+    ],
+    "nonrouted-10.safetensors": [
+      894473710,
+      "f1f9449d4624d2fed1e96a442be2a48bf21da0b8a0edb6a3363e06f77f39c7ce"
+    ],
+    "nonrouted-11.safetensors": [
+      1107495200,
+      "786ebfb7db8b6e9d14242f9de08b00318c69dfd93172e827604aeb0628e6ba53"
+    ],
+    "nonrouted-12.safetensors": [
+      1606003636,
+      "5acbee0d0ae5af2fb4a12fc2cbdc7da7cbf7f66f2e6e2d19a58da80da45dd53c"
+    ],
+    "nonrouted-13.safetensors": [
+      16211849682,
+      "dfa30e40e796a580e65e157a0f50a8e43b943130bb06a2363785be78860399e3"
+    ],
+    "params.json": [
+      5091,
+      "a9f8f33cae06158eb5fcc409463fca3b9c6345dfe3f9a4275f1501faa73a4295"
+    ],
+    "tekken.json": [
+      33528416,
+      "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+    ]
+  }
+}

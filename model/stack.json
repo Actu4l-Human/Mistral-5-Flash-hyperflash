@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "name": "mistral-5-flash",
+  "title": "Mistral 5 Flash · dual Spark",
+  "recipe_family": "mistral5",
+  "latest": "0.8.0",
+  "releases": {
+    "0.8.0": {
+      "engine": "73a95ac8c240535f869a648079dcdf17b6620189",
+      "recipes": "155795fd2859aee431d6ecc8f48a0fe927e52d7f"
+    }
+  },
+  "sources": {
+    "engine": "NVIDIA/hyperflare-inference",
+    "recipes": "nepenth/hyperflare-recipes"
+  },
+  "exporter_python": "cpython-3.12.16-linux-aarch64-gnu",
+  "tools_dir": "work/tools",
+  "max_parallel": 8,
+  "default_context": 8192,
+  "runtime": {
+    "label": "orbit",
+    "patches": [],
+    "required_flags": ["--tensor-parallel"],
+    "build_note": "Use the verified Linux ARM64 release on both Sparks."
+  },
+  "exporter": {
+    "lock": "model/uv.lock",
+    "engine_patches": ["patches/hyperflare-prepare-deps.patch"],
+    "variants": {"default": ["model/patches/unbound-tp2.patch"]},
+    "import_check": ["flare_heliopause", "hyperflare_recipes", "ignition", "huggingface_hub"]
+  },
+  "inputs": {
+    "patches/hyperflare-prepare-deps.patch": "9bdfbf21e5b88854f6fbfea3e6a803066ac3ae1a3e350bb21424afd8562fe78b",
+    "model/patches/unbound-tp2.patch": "443a14be0824fcee051c6d21fa1980491d6e0e8f1b8e926652024941e6905616",
+    "model/uv.lock": "b22c81534052dd320deb1cb244ea75b2aaeb27b90f810a95bd89e08efb124b2c"
+  }
+}

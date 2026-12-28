@@ -1,0 +1,106 @@
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index 0d603d6..f894908 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -116,6 +116,10 @@ _FLASH_PRUNED_REVISION = "ad015955e04c32b54ed38f74f515667fb73bdd0e"
+ _FLASH_PRUNED_SERVED_NAME = "NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300"
+ # Exact sum of all 49 consolidated safetensors shards from index metadata.
+ _FLASH_PRUNED_STORED_BYTES = 209_923_079_766
++_FLASH_UNBOUND_REPO = "Mixtral104/Mistral-5-Flash-422B-A24B-Unbound-MXFP4-MXFP8-1xB300"
++_FLASH_UNBOUND_REVISION = "c90fa1a1876a1ae09dc42069829e08ba1ce8932d"
++# Sum of the 49 safetensors files, including their headers.
++_FLASH_UNBOUND_STORED_BYTES = 209_931_606_502
+ # Exact unpadded text backbone + MTP packed byte estimate (baseline Flash minus pruned expert bytes
+ # and pre-quantized FP8+scale linear savings; vision tracked separately via RankCosts.vision_bytes).
+ # Per-rank 256-row padding overhead for heterogeneous pruned widths is added in adjust_weights_bytes().
+@@ -136,15 +140,25 @@ def _flash_pruned_padding_bytes(world_size: int) -> int:
+     return extra_rows * _FLASH_PRUNED_BYTES_PER_ROW
+ 
+ 
++def _is_prequantized_mxfp8_checkpoint(checkpoint: Checkpoint | None) -> bool:
++    return checkpoint is not None and checkpoint.repository in (_FLASH_PRUNED_REPO, _FLASH_UNBOUND_REPO)
++
++
+ def _is_flash_checkpoint(checkpoint: Checkpoint | None) -> bool:
+-    return checkpoint is not None and checkpoint.repository in (
+-        _FLASH_REPO,
+-        _FLASH_PRUNED_REPO,
++    return checkpoint is not None and (
++        checkpoint.repository == _FLASH_REPO or _is_prequantized_mxfp8_checkpoint(checkpoint)
+     )
+ 
+ 
+-def _is_prequantized_mxfp8_checkpoint(checkpoint: Checkpoint | None) -> bool:
+-    return checkpoint is not None and checkpoint.repository == _FLASH_PRUNED_REPO
++def _flash_resident_min_tp(context: ParameterContext) -> int:
++    if context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus):
++        return 2 if context.checkpoint.repository == _FLASH_UNBOUND_REPO else 1
++    # Before discovery, retain the TP2 candidate for pruned checkpoints. Planning rechecks the selected GPUs.
++    if _is_prequantized_mxfp8_checkpoint(context.checkpoint) and all(
++        gpu.capability == (12, 1) for gpu in context.gpus
++    ):
++        return 2
++    return 4
+ 
+ 
+ def _is_low_vram_discrete_gpus(gpus: Sequence[Any]) -> bool:
+@@ -289,6 +303,8 @@ def _flash_pruned_checkpoint(alias: str) -> Checkpoint:
+         architecture="Mistral5ForConditionalGeneration",
+         stored_bytes=_FLASH_PRUNED_STORED_BYTES,
+         device_bytes=_FLASH_PRUNED_DEVICE_BYTES,
++        # Budget the full layout until the compressed size has been measured on both ranks.
++        scale_compressed_device_bytes={"csf": _FLASH_PRUNED_DEVICE_BYTES},
+         # Conservative upper bound (MTP non-routed linears are MXFP8 on the pruned checkpoint).
+         draft_bytes=_FLASH_DRAFT_BYTES,
+         ranks=_FLASH_RANKS,
+@@ -720,9 +736,8 @@ class Mistral5Parameters(RecipeParameters):
+         if _is_prequantized_mxfp8_checkpoint(context.checkpoint):
+             sizes = tuple(size for size in sizes if _gdp_mxfp8_supported(size, context.checkpoint))
+         if _is_flash_checkpoint(context.checkpoint) and not self.tiered_moe_offload.enabled:
+-            is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
+-            if not is_sm103:
+-                sizes = tuple(size for size in sizes if size not in (1, 2))
++            minimum = _flash_resident_min_tp(context)
++            sizes = tuple(size for size in sizes if size >= minimum)
+         return sizes
+ 
+     def validate(self, context: ParameterContext) -> None:
+@@ -755,12 +770,14 @@ class Mistral5Parameters(RecipeParameters):
+                 raise UsageError(
+                     "--expert-scale-compression csf is not supported with --enable-offload / --offload-extents-dir"
+                 )
+-        if self.tiered_moe_offload.enabled or self.tiered_moe_offload.extents_dir is not None:
+-            if _is_prequantized_mxfp8_checkpoint(context.checkpoint):
++        if _is_prequantized_mxfp8_checkpoint(context.checkpoint):
++            if self.tiered_moe_offload.enabled or self.tiered_moe_offload.extents_dir is not None:
+                 raise UsageError(
+                     "--enable-offload / --offload-extents-dir is not supported for pruned heterogeneous-width "
+                     "Mistral 5 Flash checkpoints until tiered MoE supports per-layer expert widths"
+                 )
++            if context.world_size is not None and context.world_size < _flash_resident_min_tp(context):
++                raise UsageError(f"Pruned Mistral 5 Flash does not support resident TP{context.world_size} on these GPUs")
+         if self.tiered_moe_offload.enabled:
+             if self.tiered_moe_offload.predictor_weights is not None:
+                 raise UsageError(
+@@ -978,6 +995,13 @@ RECIPE = Recipe(
+         _flash_checkpoint("mistral5-flash"),
+         _flash_pruned_checkpoint("nemochonk-flash-pruned-mxfp4"),
+         _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4"),
++        replace(
++            _flash_pruned_checkpoint("mistral5-flash-unbound"),
++            repository=_FLASH_UNBOUND_REPO,
++            revision=_FLASH_UNBOUND_REVISION,
++            stored_bytes=_FLASH_UNBOUND_STORED_BYTES,
++            served_model_name=_FLASH_UNBOUND_REPO.split("/", 1)[1],
++        ),
+     ),
+     context=1_048_576,
+     page_tokens=64,
+@@ -1006,6 +1030,6 @@ RECIPE = Recipe(
+             max_draft_tokens=7,
+             token_capacity=64,
+         ),
+-        vision=VisionParameters(),
++        vision=VisionParameters(separable_encoder=True),
+     ),
+ )

@@ -1,0 +1,111 @@
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class SparkLaunch(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+
+    def launch(self, *args, **settings):
+        return subprocess.run(['./start.sh', *args], cwd=ROOT, text=True, capture_output=True,
+                              env={'HOME': str(self.home), 'PATH': '/usr/bin:/bin', 'STACK_NO_DOTENV': '1',
+                                   'STATE_DIR': str(self.home / 'state'), 'FLARE_CLUSTER': 'pair',
+                                   'FLARE_PROFILE': 'unbound', 'FLARE_VERSION': '0.8.0',
+                                   'HF_HUB_OFFLINE': '1', 'PARALLEL': '1', 'CONTEXT': '8192',
+                                   'FLARE_CORE': '', 'FLARE_BIN': '', 'PREPARE': 'auto'} | settings)
+
+    def test_preview_does_not_need_an_agent_or_download_weights(self):
+        result = self.launch('--dry-run')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for arg in ('Mixtral104/', 'orbit prepare', 'mistral5-flash-unbound', '--gpu 0',
+                    '--no-mtp', '--language-model-only', '--expert-scale-compression csf',
+                    'orbit run', '--cluster pair', '--tensor-parallel 2', '--max-concurrency 1',
+                    '--kv-cache-limit 8192', '--host 127.0.0.1', '--verify-weights'):
+            self.assertIn(arg, result.stdout)
+        self.assertNotIn('--tensor-parallel 1', result.stdout)
+        self.assertFalse((self.home / 'state').exists())
+
+    def test_control_and_unbound_use_separate_core_markers(self):
+        result = self.launch('--dry-run', FLARE_PROFILE='control')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('TTGAI/', result.stdout)
+        self.assertIn('mistral5-flash-pruned-mxfp4', result.stdout)
+        self.assertNotIn('Mixtral104/', result.stdout)
+        self.assertNotIn('core-unbound-', result.stdout)
+
+    def test_cli_parallel_override_uses_same_marker_for_export_and_start(self):
+        trial = self.launch('--dry-run', '--parallel', '2')
+        self.assertEqual(trial.returncode, 0, trial.stderr)
+        marker = next(line.split(' in ')[-1] for line in trial.stdout.splitlines() if 'Would record' in line)
+        self.assertTrue(marker.endswith('-p2-c512.path'))
+        serving = next(line for line in trial.stdout.splitlines() if 'orbit run' in line)
+        self.assertIn(marker, serving)
+
+    def test_direct_capture_never_reuses_compiled_profile(self):
+        settings = dict(MTP_DRAFT_TOKENS='3', VISION='1', PARALLEL='2')
+        direct = self.launch('--dry-run', COMPILE_FORWARDS='0', **settings)
+        self.assertEqual(direct.returncode, 0, direct.stderr)
+        self.assertIn('--no-compile --mtp-draft-tokens 3', direct.stdout)
+        self.assertNotIn('--compile-workers', direct.stdout)
+        self.assertIn('mtp3-v1-p2-c4096-no-compile.path', direct.stdout)
+        compiled = self.launch('--dry-run', **settings)
+        self.assertIn('mtp3-v1-p2-c4096.path', compiled.stdout)
+        self.assertNotIn('--no-compile', compiled.stdout)
+        self.assertNotEqual(self.launch('--dry-run', COMPILE_FORWARDS='bad').returncode, 0)
+        small = self.launch('--dry-run', COMPILE_FORWARDS='0', PACK_LM_HEAD='1',
+                            PREFILL_CHUNK_SIZE='3136', **settings)
+        self.assertEqual(small.returncode, 0, small.stderr)
+        self.assertIn('--lm-head-quantization bf12', small.stdout)
+        self.assertIn('mtp3-v1-p2-c3136-no-compile-bf12.path', small.stdout)
+        self.assertNotIn('--lm-head-quantization', direct.stdout)
+        self.assertNotEqual(self.launch('--dry-run', PACK_LM_HEAD='bad').returncode, 0)
+
+    def test_distinct_export_capacity_and_load_time_depth(self):
+        trial = self.launch('--dry-run', MTP_DRAFT_TOKENS='5', ORBIT_DRAFT_LIMIT='3',
+                            PARALLEL='2', VISION='1')
+        self.assertEqual(trial.returncode, 0, trial.stderr)
+        export = next(s for s in trial.stdout.splitlines() if 'orbit prepare' in s)
+        serve = next(s for s in trial.stdout.splitlines() if 'orbit run' in s)
+        self.assertIn('--mtp-draft-tokens 5 --include-no-mtp', export)
+        self.assertIn('--image-concurrency 1', export)
+        self.assertIn('--prefill-chunk-size 4096', export)
+        self.assertIn('mtp5-v1-p2-c4096.path', trial.stdout)
+        self.assertIn('--mtp-draft-tokens 3', serve)
+        self.assertNotIn('--mtp-draft-tokens 5', serve)
+        for setting in ({'ORBIT_DRAFT_LIMIT': '3'}, {'PREFILL_CHUNK_SIZE': '123'},
+                        {'PREFILL_CHUNK_SIZE': '1024', 'VISION': '1'}):
+            self.assertNotEqual(self.launch('--dry-run', **setting).returncode, 0)
+
+    def test_prepared_core_skips_export_but_requires_tp2_verification(self):
+        result = self.launch('--dry-run', '--core', '/trusted/core.safetensors', '--parallel', '2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('orbit prepare', result.stdout)
+        self.assertIn('inspect /trusted/core.safetensors --tensor-parallel 2', result.stdout)
+        self.assertIn('--max-concurrency 2', result.stdout)
+
+    def test_invalid_settings_fail_before_preparation(self):
+        for settings in ({'FLARE_VERSION': '0.7.11'}, {'FLARE_PROFILE': 'other'},
+                         {'FLARE_CLUSTER': '--help'}, {'HOST': '0.0.0.0'}, {'PREPARE': '0'}):
+            with self.subTest(settings=settings):
+                result = self.launch('--dry-run', **settings)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('orbit prepare', result.stdout)
+
+    def test_unpaired_and_wrong_size_clusters_fail_before_install(self):
+        path = self.home / '.config/flare/orbit.toml'
+        path.parent.mkdir(parents=True)
+        for nodes in (None, ['local'], ['local', 'local'], ['local', 'peer', 'third']):
+            with self.subTest(nodes=nodes):
+                if nodes:
+                    path.write_text(f'[cluster.pair]\nnodes = {nodes!r}\n')
+                result = self.launch()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('orbit.toml', result.stderr)
+                self.assertNotIn('Downloading', result.stdout)
