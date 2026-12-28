@@ -37,6 +37,10 @@ if [[ -n ${ORBIT_DRAFT_LIMIT:-} ]]; then
 fi
 # The launch floor applies to the resident core. Ignition separately admits the larger export plan.
 export ORBIT_MIN_AVAILABLE_GIB=104
+if [[ $VISION == 1 && $MTP_DRAFT_TOKENS != 0 ]]; then
+  # The combined core needs 105.6 GiB on rank zero and more on rank one.
+  export ORBIT_MIN_AVAILABLE_GIB=106
+fi
 export SERVED_NAME=${SERVED_NAME:-$STACK_NAME-$FLARE_PROFILE}
 if [[ ${1:-} != start ]]; then
   [[ $PARALLEL =~ ^[1-9]$ ]] || die "PARALLEL must be 1–$stack_max_parallel"

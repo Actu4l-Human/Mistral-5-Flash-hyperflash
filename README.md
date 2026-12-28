@@ -16,7 +16,7 @@ FLARE_PROFILE=control ./start.sh --dry-run
 
 ## Prepare both machines
 
-1. Use the same checkout on both Sparks. Check `free -h`, `df -h` and `rdma link`. Each checkpoint takes about 196 GiB on rank zero. Allow another 184 GiB for the baseline core, plus staging, compiler caches and the worker's payload. Other profiles need their own space. GB10 shares memory with Linux. The launcher checks for 104 GiB `MemAvailable` before startup. The Ignition planner can require more during export. Neither check proves that compilation will fit. Do not count swap as available GPU memory.
+1. Use the same checkout on both Sparks. Check `free -h`, `df -h` and `rdma link`. Each checkpoint takes about 196 GiB on rank zero. Allow another 184 GiB for the baseline core, plus staging, compiler caches and the worker's payload. Other profiles need their own space. GB10 shares memory with Linux. The launcher checks for 106 GiB `MemAvailable` with vision and MTP together, or 104 GiB otherwise. The Ignition planner can require more during export. Neither check proves that compilation will fit. Do not count swap as available GPU memory.
 2. From the checkout root on each host, install the verified ARM64 release, then build the pinned exporter. These steps do not pair agents or change service settings.
 
    ```bash
