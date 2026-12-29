@@ -1,0 +1,242 @@
+diff --git a/hyperflare_recipes/recipes/mistral5/attention.py b/hyperflare_recipes/recipes/mistral5/attention.py
+index fb7731e..0417074 100644
+--- a/hyperflare_recipes/recipes/mistral5/attention.py
++++ b/hyperflare_recipes/recipes/mistral5/attention.py
+@@ -689,7 +689,8 @@ class PreparedDSAIndexer:
+             self.dcp_gathers = tuple(gathers)
+             self._dcp_use_gate = bool(gathers and gathers[0][3].gated)
+             gate_tensor = scratch.merge_gate if self._dcp_use_gate else None
+-            if self._dcp_use_gate:
++            self._fuse_score_gate = context.fuse_score_gate(mode, self.tokens, gate_tensor)
++            if self._dcp_use_gate and not self._fuse_score_gate:
+                 self._gate_compiled, self._gate_options = prepare_compute_merge_gate(
+                     metadata.positions,
+                     scratch.merge_gate,
+@@ -702,6 +703,7 @@ class PreparedDSAIndexer:
+                 metadata.cache_lengths[:first_end],
+                 scratch.packed_scores[0, :first_end],
+                 gate=gate_tensor,
++                gate_positions=metadata.positions if self._fuse_score_gate else None,
+             )
+             self._merge_compiled, self._merge_options = prepare_merge_owned_topk(
+                 scratch.gathered_scores[0, :first_end],
+@@ -784,6 +786,7 @@ class PreparedDSAIndexer:
+             gate = None
+             if self._dcp_use_gate:
+                 gate = torch.empty((1,), dtype=torch.int32, device=source.device)
++            if gate is not None and not self._fuse_score_gate:
+                 compute_merge_gate(
+                     meta.positions, gate, topk=topk, compiled=self._gate_compiled, options=self._gate_options
+                 )
+@@ -797,6 +800,7 @@ class PreparedDSAIndexer:
+                     meta.cache_lengths[start:end],
+                     packed,
+                     gate=gate,
++                    gate_positions=meta.positions if self._fuse_score_gate else None,
+                     compiled=self._pack_compiled,
+                     options=self._pack_options,
+                 )
+@@ -823,7 +827,7 @@ class PreparedDSAIndexer:
+         assert self.scratch.gathered_scores is not None
+         topk = self.dsa.topk
+         gate = self.scratch.merge_gate if self._dcp_use_gate else None
+-        if gate is not None:
++        if gate is not None and not self._fuse_score_gate:
+             compute_merge_gate(
+                 meta.positions, gate, topk=topk, compiled=self._gate_compiled, options=self._gate_options
+             )
+@@ -836,6 +840,7 @@ class PreparedDSAIndexer:
+                 meta.cache_lengths[start:end],
+                 packed,
+                 gate=gate,
++                gate_positions=meta.positions if self._fuse_score_gate else None,
+                 compiled=self._pack_compiled,
+                 options=self._pack_options,
+             )
+diff --git a/hyperflare_recipes/recipes/mistral5/dcp.py b/hyperflare_recipes/recipes/mistral5/dcp.py
+index cc3ae71..a82b832 100644
+--- a/hyperflare_recipes/recipes/mistral5/dcp.py
++++ b/hyperflare_recipes/recipes/mistral5/dcp.py
+@@ -31,6 +31,7 @@ from .pool import PAGE_TOKENS
+ 
+ # Rows per collective slice: bounds head-exchange and candidate-gather scratch during chunked prefill.
+ SLICE_ROWS = 256
++_PACK_GATE_ROWS = 32
+ _EMPTY_KEY = tl.constexpr(-9223372036854775808)
+ _LOCAL_IDX_MASK = tl.constexpr(0x3FFFFFFF)  # 30 bits -> supports >1B local tokens (2B-4B global context)
+ 
+@@ -117,17 +118,29 @@ def _pack_scores_kernel(
+     local_lens_ptr,
+     packed_ptr,
+     gate_ptr,
++    positions_ptr,
+     idx_stride,
+     score_stride,
+     packed_stride,
+     TOPK: tl.constexpr,
+     HAS_GATE: tl.constexpr,
++    GATE_BLOCK: tl.constexpr,
+ ):
+     """Sanitize local top-k float32 scores into ``packed_ptr`` (invalid/out-of-range -> ``-inf``)."""
++    row = tl.program_id(0).to(tl.int64)
+     if HAS_GATE:
+-        if tl.load(gate_ptr) == 0:
++        if GATE_BLOCK:
++            # Every CTA makes the same batch-wide decision. Only CTA 0 publishes
++            # it for the subsequent gather and merge; no CTA reads a peer's store.
++            offs = tl.arange(0, GATE_BLOCK)
++            pos = tl.load(positions_ptr + offs, mask=offs < tl.num_programs(0), other=-1).to(tl.int64)
++            need = tl.max((pos >= TOPK).to(tl.int32), axis=0)
++            if row == 0:
++                tl.store(gate_ptr, need)
++        else:
++            need = tl.load(gate_ptr)
++        if need == 0:
+             return
+-    row = tl.program_id(0).to(tl.int64)
+     local_len = tl.load(local_lens_ptr + row).to(tl.int32)
+     cols = tl.arange(0, TOPK)
+     idx = tl.load(indices_ptr + row * idx_stride + cols).to(tl.int32)
+@@ -250,6 +263,14 @@ def compute_merge_gate(
+         _launch(_compute_merge_gate_kernel, (1,), (positions, gate), ROWS=rows, TOPK=int(topk), BLOCK=block, num_warps=4)
+ 
+ 
++def _pack_gate_args(gate, positions, local_lens, rows):
++    if positions is None:
++        return local_lens if gate is None else gate, local_lens, 0
++    if gate is None or positions.shape != (rows,) or rows > _PACK_GATE_ROWS or not positions.is_contiguous():
++        raise ValueError("Fused DCP packing requires a gate and one small, complete batch of positions")
++    return gate, positions, _PACK_GATE_ROWS
++
++
+ def prepare_pack_scores(
+     indices: torch.Tensor,
+     scores: torch.Tensor,
+@@ -257,11 +278,11 @@ def prepare_pack_scores(
+     packed: torch.Tensor,
+     *,
+     gate: torch.Tensor | None = None,
++    gate_positions: torch.Tensor | None = None,
+ ):
+     rows, topk = int(indices.shape[0]), int(indices.shape[1])
+-    gate_arg = local_lens if gate is None else gate
+-    has_gate = gate is not None
+-    options = dict(TOPK=topk, HAS_GATE=has_gate, num_warps=4)
++    gate_arg, pos_arg, block = _pack_gate_args(gate, gate_positions, local_lens, rows)
++    options = dict(TOPK=topk, HAS_GATE=gate is not None, GATE_BLOCK=block, num_warps=4)
+     compiled = prepare_triton(
+         _pack_scores_kernel,
+         (
+@@ -270,6 +291,7 @@ def prepare_pack_scores(
+             local_lens,
+             packed,
+             gate_arg,
++            pos_arg,
+             int(indices.stride(0)),
+             int(scores.stride(0)),
+             int(packed.stride(0)),
+@@ -287,26 +309,30 @@ def pack_scores(
+     packed: torch.Tensor,
+     *,
+     gate: torch.Tensor | None = None,
++    gate_positions: torch.Tensor | None = None,
+     compiled=None,
+     options: dict | None = None,
+ ) -> None:
+     rows, topk = int(indices.shape[0]), int(indices.shape[1])
+-    gate_arg = local_lens if gate is None else gate
++    gate_arg, pos_arg, block = _pack_gate_args(gate, gate_positions, local_lens, rows)
+     args = (
+         indices,
+         scores,
+         local_lens,
+         packed,
+         gate_arg,
++        pos_arg,
+         int(indices.stride(0)),
+         int(scores.stride(0)),
+         int(packed.stride(0)),
+     )
+     if compiled is not None:
+-        assert options is not None
++        assert options is not None and options["GATE_BLOCK"] == block
+         launch_triton(_pack_scores_kernel, compiled, args, (rows, 1, 1), **options)
+     else:
+-        _launch(_pack_scores_kernel, (rows,), args, TOPK=topk, HAS_GATE=gate is not None, num_warps=4)
++        _launch(
++            _pack_scores_kernel, (rows,), args, TOPK=topk, HAS_GATE=gate is not None, GATE_BLOCK=block, num_warps=4
++        )
+ 
+ 
+ def prepare_merge_owned_topk(
+@@ -397,6 +423,15 @@ class ContextParallel:
+     coordinator: object
+     remote: bool = False
+ 
++    def fuse_score_gate(self, mode: str, rows: int, gate: torch.Tensor | None) -> bool:
++        # A single collective slice must see all global positions, including padded rows.
++        return (
++            gate is not None
++            and self.shards.world == 2
++            and mode == "decode"
++            and 0 < rows <= min(SLICE_ROWS, _PACK_GATE_ROWS)
++        )
++
+     def slices(self, rows: int) -> list[tuple[int, int]]:
+         return [(start, min(start + SLICE_ROWS, rows)) for start in range(0, rows, SLICE_ROWS)]
+ 
+diff --git a/hyperflare_recipes/recipes/mistral5/mtp.py b/hyperflare_recipes/recipes/mistral5/mtp.py
+index e393de2..b11c77c 100644
+--- a/hyperflare_recipes/recipes/mistral5/mtp.py
++++ b/hyperflare_recipes/recipes/mistral5/mtp.py
+@@ -2073,7 +2073,8 @@ class _MTPLane(_MTPCacheWriteLane):
+                 self._dcp_attn_slices = tuple(attn_slices)
+                 self._dcp_use_gate = bool(cand_gathers and cand_gathers[0][2].gated)
+                 gate_tensor = self.merge_gate if self._dcp_use_gate else None
+-                if self._dcp_use_gate:
++                self._fuse_score_gate = context.fuse_score_gate(mode, rows, gate_tensor)
++                if self._dcp_use_gate and not self._fuse_score_gate:
+                     self._dcp_gate_compiled, self._dcp_gate_opts = prepare_compute_merge_gate(
+                         self.metadata.positions,
+                         self.merge_gate,
+@@ -2086,6 +2087,7 @@ class _MTPLane(_MTPCacheWriteLane):
+                     self.metadata.cache_lengths[:first_end],
+                     self.packed_scores[:first_end],
+                     gate=gate_tensor,
++                    gate_positions=self.metadata.positions if self._fuse_score_gate else None,
+                 )
+                 self._dcp_merge_compiled, self._dcp_merge_opts = prepare_merge_owned_topk(
+                     self.gathered_scores[:first_end],
+@@ -2548,7 +2550,7 @@ class _MTPLane(_MTPCacheWriteLane):
+                 assert self.packed_scores is not None and self.gathered_scores is not None
+                 topk = self.dsa_cfg.topk
+                 gate = self.merge_gate if self._dcp_use_gate else None
+-                if gate is not None:
++                if gate is not None and not self._fuse_score_gate:
+                     compute_merge_gate(
+                         self.metadata.positions,
+                         gate,
+@@ -2565,6 +2567,7 @@ class _MTPLane(_MTPCacheWriteLane):
+                         self.metadata.cache_lengths[start:end],
+                         packed,
+                         gate=gate,
++                        gate_positions=self.metadata.positions if self._fuse_score_gate else None,
+                         compiled=self._dcp_pack_compiled,
+                         options=self._dcp_pack_opts,
+                     )
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index 1520b01..e99660c 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -994,9 +994,9 @@ RECIPE = Recipe(
+         _flash_checkpoint("nemochonk-flash"),
+         _flash_checkpoint("mistral5-flash"),
+         _flash_pruned_checkpoint("nemochonk-flash-pruned-mxfp4"),
+-        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4"),
++        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4-short-v1"),
+         replace(
+-            _flash_pruned_checkpoint("mistral5-flash-unbound"),
++            _flash_pruned_checkpoint("mistral5-flash-unbound-short-v1"),
+             repository=_FLASH_UNBOUND_REPO,
+             revision=_FLASH_UNBOUND_REVISION,
+             stored_bytes=_FLASH_UNBOUND_STORED_BYTES,
