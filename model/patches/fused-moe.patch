@@ -1,0 +1,584 @@
+Mistral 5: pack TP2 RoCEnante decode, verify and draft MoE reductions
+
+Adapted for the bound 0.8.0 decoder from local-inference-lab/hyperflare-blackwell-recipes
+PR #811 (FujitsuPolycom, de0946bbf3dabfbb1bed6a9ff1450a602a732b76) and PR #632 (WynnD).
+Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright 2026 Flare community contributors
+SPDX-License-Identifier: Apache-2.0
+
+diff --git a/hyperflare_recipes/recipes/mistral5/bootstrap.py b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+index bc87363..6099fe8 100644
+--- a/hyperflare_recipes/recipes/mistral5/bootstrap.py
++++ b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+@@ -139,6 +139,7 @@ from .mixed import (
+     PreparedMixedW1Core,
+     PreparedMixedW1Round,
+ )
++from .moe import FusedMoEScratch, can_fuse_moe_all_reduce
+ from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
+ from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
+ from .recipe import (
+@@ -1526,6 +1527,16 @@ class _PreparedMTPPrefill:
+             )
+ 
+ 
++def _fused_moe_rows(decode_caps, latent_dim, hidden, runtime, prefill_runtime) -> tuple[int, ...]:
++    """Plan each resident draft lane against the same runtime used to prepare it."""
++    return tuple(
++        rows for rows in decode_caps
++        if can_fuse_moe_all_reduce(
++            _prefill_collective_runtime(rows, runtime, prefill_runtime), "decode", rows, latent_dim, hidden
++        )
++    )
++
++
+ class _MTPCollectives:
+     """Dispatch MTP residual-width, latent-width, and vocabulary collective calls per prepared graph row capacity."""
+ 
+@@ -1548,11 +1559,13 @@ class _MTPCollectives:
+         session,
+         name: str,
+         include_vocab_gather: bool = True,
++        fused_moe: dict[int, FusedMoEScratch] | None = None,
+     ) -> None:
+         self._dim = dim
+         self._latent_dim = latent_dim
+         self._dim_ar: dict[int, PreparedAllReduce] = {}
+         self._latent_ar: dict[int, PreparedAllReduce] = {}
++        self._fused_moe_ar: dict[int, PreparedAllReduce] = {}
+         self._vocab_ag: dict[int, PreparedAllGather] = {}
+         if runtime is not None and getattr(runtime, "world_size", 1) > 1:
+             dim_rows = tuple(sorted(set(dim_row_counts)))
+@@ -1571,7 +1584,13 @@ class _MTPCollectives:
+                     ar_d.functional(session=session)
+                     self._dim_ar[rows] = ar_d
+ 
+-            latent_rows = tuple(sorted(set(latent_row_counts)))
++            for rows, pair in (fused_moe or {}).items():
++                self._fused_moe_ar[rows] = PreparedAllReduce(
++                    pair.local, pair.reduced, runtime=_prefill_collective_runtime(rows, runtime, prefill_runtime),
++                    coordinator=coordinator, session=session, name=f"{name}.ar_moe_{rows}",
++                )
++
++            latent_rows = tuple(sorted(set(latent_row_counts) - self._fused_moe_ar.keys()))
+             if latent_rows:
+                 lat_src = torch.zeros((latent_rows[-1], latent_dim), dtype=torch.bfloat16, device=device)
+                 lat_dst = torch.empty_like(lat_src)
+@@ -1606,7 +1625,14 @@ class _MTPCollectives:
+ 
+     def all_reduce(self, tensor: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
+         rows, cols = int(tensor.shape[0]), int(tensor.shape[1])
+-        table = self._dim_ar if cols == self._dim else self._latent_ar
++        if cols == self._dim:
++            table = self._dim_ar
++        elif cols == self._latent_dim:
++            table = self._latent_ar
++        elif cols == self._dim + self._latent_dim:
++            table = self._fused_moe_ar
++        else:
++            raise KeyError(f"no prepared MTP all-reduce for shape {(rows, cols)}")
+         op = table.get(rows)
+         if op is None:
+             raise KeyError(f"no prepared MTP all-reduce for shape {(rows, cols)}")
+@@ -1717,6 +1743,13 @@ class _SpeculativeContext:
+             else max_prefill_tokens
+         )
+         logits_dtype = torch.float32 if weights.config.unemb_logits_in_fp32 else torch.bfloat16
++        assert weights.mtp is not None
++        fused_moe = {}
++        if not getattr(weights.mtp.ffn.experts, "_is_offloaded_layer_scales", False):
++            latent_dim = weights.config.moe.expert_latent_dim
++            hidden = weights.config.dim
++            for rows in _fused_moe_rows(decode_caps, latent_dim, hidden, runtime, prefill_runtime):
++                fused_moe[rows] = FusedMoEScratch.allocate(rows, latent_dim, hidden, device)
+         self.mtp_collectives = (
+             _MTPCollectives(
+                 dim_row_counts=tuple(sorted({*decode_caps, *absorb_caps, eff_max_prefill_tokens})),
+@@ -1735,11 +1768,11 @@ class _SpeculativeContext:
+                 session=session,
+                 name="mistral5.mtp",
+                 include_vocab_gather=not self.vocabulary_parallel,
++                fused_moe=fused_moe,
+             )
+             if weights.shard.world_size > 1
+             else None
+         )
+-        assert weights.mtp is not None
+         draft_lm_head = weights.lm_head if weights.mtp.draft_head is None else weights.mtp.draft_head
+         donor_kv = pool.sparse_mqa(DONOR_KV_BLOCK_IDX) if weights.mtp.global_kv_tap is not None else None
+         self.mtp = PreparedMistral5MTP(
+@@ -1760,6 +1793,7 @@ class _SpeculativeContext:
+             session=session,
+             workspace=workspaces.main,
+             all_reduce=None if self.mtp_collectives is None else self.mtp_collectives.all_reduce,
++            fused_moe=fused_moe,
+             vocab_all_gather=(
+                 None
+                 if self.mtp_collectives is None or self.vocabulary_parallel
+@@ -1831,6 +1865,7 @@ class _SpeculativeContext:
+             allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(
+                 weights, max_verify_tokens, mode="verify"
+             ),
++            pack_moe=can_fuse_moe_all_reduce(runtime, "verify", min_verify_tokens, cfg.moe.expert_latent_dim, cfg.dim),
+             dedicated_selected_positions=pool.include_donor_indices,
+         )
+ 
+diff --git a/hyperflare_recipes/recipes/mistral5/decoder.py b/hyperflare_recipes/recipes/mistral5/decoder.py
+index 494ea31..7617603 100644
+--- a/hyperflare_recipes/recipes/mistral5/decoder.py
++++ b/hyperflare_recipes/recipes/mistral5/decoder.py
+@@ -37,7 +37,7 @@ from .gdp import (
+     run_gdp_multi_layer_commit,
+ )
+ from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights, w2_weight_supports_fused_mxfp8
+-from .moe import LatentMoEScratch, PreparedLatentMoE
++from .moe import LatentMoEScratch, PreparedLatentMoE, can_fuse_moe_all_reduce
+ from .pool import PAGE_TOKENS, Mistral5StatePool
+ from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights
+ from .wide_residual import (
+@@ -316,6 +316,7 @@ class DecoderScratch:
+         allocate_tiered_scratch: bool = False,
+         allocate_tiered_prefill_acc: bool = False,
+         dedicated_selected_positions: bool = False,
++        pack_moe: bool = False,
+     ) -> DecoderScratch:
+         if type(tokens) is not int or tokens <= 0:
+             raise ValueError("DecoderScratch token capacity must be a positive integer")
+@@ -436,6 +437,7 @@ class DecoderScratch:
+                 allocate_intermediate=allocate_intermediate,
+                 allocate_tiered_scratch=allocate_tiered_scratch,
+                 allocate_tiered_prefill_acc=allocate_tiered_prefill_acc,
++                pack_moe=pack_moe,
+             ),
+             overlay_slab=slab,
+         )
+@@ -575,6 +577,7 @@ class _PreparedBlock:
+     next_emit_mixer_mxfp8: bool
+     next_has_shortcut: bool
+     steering: LayerSteeringV2 | None = None
++    fused_moe: PreparedAllReduce | None = None
+ 
+ 
+ def decoder_weights_have_mxfp8_inputs(weights: Mistral5Weights) -> bool:
+@@ -671,7 +674,7 @@ class PreparedMistral5Decoder:
+     backed by an isolated ``moe_workspace`` while the main stream concurrently runs
+     the mixer, mixer-to-FFN wide-residual transition, and post-mixer shared expert.
+     In TP > 1, the side stream executes the collective-free rank-local routed path
+-    and joins before the latent-width routed all-reduce on the main stream.
++    and joins before the main-stream latent or packed latent + shared all-reduce.
+     """
+ 
+     def __init__(
+@@ -799,6 +802,9 @@ class PreparedMistral5Decoder:
+             and bool(gdp_blocks)
+             and all(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
+         )
++        fuse_moe = not has_tiered_moe and can_fuse_moe_all_reduce(
++            runtime, mode, self.tokens, config.moe.expert_latent_dim, config.dim
++        )
+         self.scratch = (
+             DecoderScratch.allocate(
+                 self.tokens,
+@@ -817,6 +823,7 @@ class PreparedMistral5Decoder:
+                 allocate_tiered_scratch=has_tiered_moe,
+                 allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(weights, self.tokens, mode=mode),
+                 dedicated_selected_positions=pool.include_donor_indices,
++                pack_moe=fuse_moe,
+             )
+             if scratch is None
+             else scratch
+@@ -948,6 +955,7 @@ class PreparedMistral5Decoder:
+             else self.scratch.ffn_mx.as_mxfp8_rows()
+         )
+ 
++        packed = self.scratch.moe.fused if fuse_moe else None
+         prepared_blocks: list[_PreparedBlock] = []
+         gdp_block_indices: list[int] = []
+         gdp_verify_plan = None
+@@ -1019,6 +1027,7 @@ class PreparedMistral5Decoder:
+             dense_ffn: PreparedUngatedMLP | None = None
+             dense_ffn_all_reduce: PreparedAllReduce | None = None
+             moe_layer: PreparedLatentMoE | None = None
++            fused_moe = None
+             ffn_emit_mxfp8 = False
+             routed_task: side_streams.Task | None = None
+ 
+@@ -1094,9 +1103,15 @@ class PreparedMistral5Decoder:
+                         shared_encoded=ffn_mx_rows if ffn_emit_mxfp8 else None,
+                         activation_mode=activation_mode,
+                         reserve_sms=moe_reserve_sms,
+-                        runtime=runtime,
++                        runtime=runtime if packed is None else None,
+                         coordinator=coordinator,
+                     )
++                    if packed is not None:
++                        # The block owns the sole collective. Both MoE branches stay rank-local until the join.
++                        fused_moe = PreparedAllReduce(
++                            packed.local, packed.reduced, runtime=runtime, coordinator=coordinator,
++                            session=session, name=f"{block_prefix}.moe.fused_all_reduce",
++                        )
+                     if self.stream_overlap:
+                         if isinstance(moe_workspace, ScratchArena):
+                             if isinstance(mixer, PreparedSparseMQA):
+@@ -1119,7 +1134,7 @@ class PreparedMistral5Decoder:
+                                     reserve_sms=_collective_reserve_sms(moe_layer.shared_all_reduce.runtime),
+                                 )
+                         layer_ref = moe_layer
+-                        if layer_ref.has_routed_collective:
++                        if fused_moe is not None or layer_ref.has_routed_collective:
+                             def _run_side(inputs, outputs, _layer=layer_ref):
+                                 _layer.run_routed_local(inputs[0], output=outputs[0])
+                         else:
+@@ -1183,6 +1198,7 @@ class PreparedMistral5Decoder:
+                     dense_ffn=dense_ffn,
+                     dense_ffn_all_reduce=dense_ffn_all_reduce,
+                     moe=moe_layer,
++                    fused_moe=fused_moe,
+                     ffn_emit_mxfp8=ffn_emit_mxfp8,
+                     routed_task=routed_task,
+                     end_write_next_read=end_write_next_read,
+@@ -1317,10 +1333,11 @@ class PreparedMistral5Decoder:
+                 assert block.moe is not None and shortcut_in is not None
+                 if block.routed_task is not None:
+                     side_inputs = [shortcut_in, meta.gdp.num_tokens]
+-                    side_outputs = [
+-                        scratch.moe.expert_out if block.moe.has_routed_collective else scratch.moe.routed_output
+-                    ]
++                    needs_latent = block.fused_moe is not None or block.moe.has_routed_collective
++                    side_outputs = [scratch.moe.expert_out if needs_latent else scratch.moe.routed_output]
+                     block.routed_task.launch(streams, side_inputs, side_outputs)
++                elif block.fused_moe is not None:
++                    local_latent = block.moe.run_routed_local(shortcut_in)
+                 else:
+                     routed_out = block.moe.run_routed(shortcut_in)
+ 
+@@ -1375,10 +1392,16 @@ class PreparedMistral5Decoder:
+                     if block.routed_task is not None:
+                         assert side_inputs is not None and side_outputs is not None
+                         block.routed_task.join(shared_out, side_inputs, side_outputs)
+-                        if block.moe.has_routed_collective:
++                        if block.fused_moe is not None:
++                            local_latent = side_outputs[0]
++                        elif block.moe.has_routed_collective:
+                             routed_out = block.moe.finish_routed(side_outputs[0])
+                         else:
+                             routed_out = side_outputs[0]
++                    if block.fused_moe is not None:
++                        assert scratch.moe.fused is not None
++                        reduced, shared_out = scratch.moe.fused.reduce(block.fused_moe, local_latent, shared_out)
++                        routed_out = block.moe.finish_routed(reduced)
+                     end_update = routed_out
+                     end_extra = shared_out
+                 if block.steering is not None:
+diff --git a/hyperflare_recipes/recipes/mistral5/mlp.py b/hyperflare_recipes/recipes/mistral5/mlp.py
+index b34ec35..eb8cc45 100644
+--- a/hyperflare_recipes/recipes/mistral5/mlp.py
++++ b/hyperflare_recipes/recipes/mistral5/mlp.py
+@@ -194,6 +194,7 @@ class UngatedMLPScratch:
+         buffers=None,
+         allocate_w2_mx: bool = False,
+         allocate_intermediate: bool | None = None,
++        output: torch.Tensor | None = None,
+     ) -> UngatedMLPScratch:
+         if any(type(value) is not int or value <= 0 for value in (tokens, hidden, intermediate)):
+             raise ValueError("UngatedMLPScratch dimensions must be positive integers")
+@@ -213,7 +214,15 @@ class UngatedMLPScratch:
+         )
+         need_inter = (w2_mx is None) if allocate_intermediate is None else bool(allocate_intermediate)
+         inter = make(intermediate) if need_inter else None
+-        return cls(make(intermediate), inter, make(hidden), w2_mx=w2_mx)
++        projected = make(intermediate)
++        if output is None:
++            output = make(hidden)
++        elif (
++            output.shape != (tokens, hidden) or output.dtype != torch.bfloat16
++            or output.device != projected.device or not output.is_contiguous()
++        ):
++            raise ValueError("shared MLP output must be contiguous BF16 [tokens, hidden] on the projection device")
++        return cls(projected, inter, output, w2_mx=w2_mx)
+ 
+     def rows(self, tokens: int) -> UngatedMLPScratch:
+         if type(tokens) is not int or not 0 < tokens <= self.output.shape[0]:
+diff --git a/hyperflare_recipes/recipes/mistral5/moe.py b/hyperflare_recipes/recipes/mistral5/moe.py
+index 5120c84..489b1e6 100644
+--- a/hyperflare_recipes/recipes/mistral5/moe.py
++++ b/hyperflare_recipes/recipes/mistral5/moe.py
+@@ -5,7 +5,7 @@
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ 
+ import torch
+ import triton
+@@ -261,6 +261,57 @@ class _PreparedLogitBiasRouter:
+         return None
+ 
+ 
++def _can_pack_moe(latent_dim: int, hidden: int) -> bool:
++    return latent_dim > 0 and hidden > 0 and latent_dim % 8 == 0 and hidden % 8 == 0
++
++
++def can_fuse_moe_all_reduce(runtime, mode: str, tokens: int, latent_dim: int, hidden: int) -> bool:
++    """Match the TP2 RoCEnante BF16 pack and payload limits without resizing either channel."""
++    if mode not in ("decode", "verify") or getattr(runtime, "algorithm", None) != "rocenante":
++        return False
++    if runtime.world_size != 2 or not _can_pack_moe(latent_dim, hidden):
++        return False
++    return 0 < tokens * (latent_dim + hidden) * 2 <= max(runtime.max_size, runtime.pipe_bytes)
++
++
++@dataclass(frozen=True)
++class FusedMoEScratch:
++    """Two disjoint BF16 payloads. Within each, all latent rows precede all shared rows."""
++
++    local: torch.Tensor
++    reduced: torch.Tensor
++    local_latent: torch.Tensor
++    local_shared: torch.Tensor
++    reduced_latent: torch.Tensor
++    reduced_shared: torch.Tensor
++
++    @classmethod
++    def allocate(cls, tokens: int, latent_dim: int, hidden: int, device) -> FusedMoEScratch:
++        local = torch.zeros((tokens, latent_dim + hidden), dtype=torch.bfloat16, device=device)
++        return cls._bind(local, torch.zeros_like(local), latent_dim)
++
++    @classmethod
++    def _bind(cls, local, reduced, latent_dim) -> FusedMoEScratch:
++        rows, width = local.shape
++        split = rows * latent_dim
++
++        def views(tensor):
++            flat = tensor.view(-1)
++            return flat[:split].view(rows, latent_dim), flat[split:].view(rows, width - latent_dim)
++
++        return cls(local, reduced, *views(local), *views(reduced))
++
++    def rows(self, tokens: int) -> FusedMoEScratch:
++        # The shared slice moves with the active capacity, not the backing allocation.
++        return self._bind(self.local[:tokens], self.reduced[:tokens], self.local_latent.shape[1])
++
++    def reduce(self, collective, latent, shared) -> tuple[torch.Tensor, torch.Tensor]:
++        if latent is not self.local_latent or shared is not self.local_shared:
++            raise ValueError("fused MoE requires the bound routed and shared producer views")
++        collective(self.local, self.reduced, dependencies=(latent, shared))
++        return self.reduced_latent, self.reduced_shared
++
++
+ @dataclass(frozen=True)
+ class LatentMoEScratch:
+     """Caller-owned graph scratch reusable across serialized Shortcut Latent MoE layers."""
+@@ -277,6 +328,7 @@ class LatentMoEScratch:
+     tiered_local_ids: torch.Tensor | None = None
+     tiered_local_weights: torch.Tensor | None = None
+     tiered_prefill_acc: torch.Tensor | None = None
++    fused: FusedMoEScratch | None = None
+ 
+     @classmethod
+     def allocate(
+@@ -293,6 +345,7 @@ class LatentMoEScratch:
+         allocate_intermediate: bool | None = None,
+         allocate_tiered_scratch: bool = False,
+         allocate_tiered_prefill_acc: bool = False,
++        pack_moe: bool = False,
+     ) -> LatentMoEScratch:
+         if type(tokens) is not int or tokens <= 0:
+             raise ValueError("LatentMoEScratch token capacity must be a positive integer")
+@@ -311,10 +364,20 @@ class LatentMoEScratch:
+                 return torch.zeros(shape, dtype=dtype, device=device)
+             return shared_buffers.zeros(shape, dtype)
+ 
+-        expert_out = make_routed((tokens, moe.expert_latent_dim), torch.bfloat16)
+-        reduced_expert_out = (
+-            expert_out if world_size == 1 else make_routed((tokens, moe.expert_latent_dim), torch.bfloat16)
+-        )
++        fused = None
++        if (
++            pack_moe and world_size == 2 and not allocate_tiered_scratch
++            and routed_buffers is None and shared_buffers is None
++            and _can_pack_moe(moe.expert_latent_dim, hidden)
++        ):
++            fused = FusedMoEScratch.allocate(tokens, moe.expert_latent_dim, hidden, device)
++            expert_out = fused.local_latent
++            reduced_expert_out = fused.reduced_latent
++        else:
++            expert_out = make_routed((tokens, moe.expert_latent_dim), torch.bfloat16)
++            reduced_expert_out = (
++                expert_out if world_size == 1 else make_routed((tokens, moe.expert_latent_dim), torch.bfloat16)
++            )
+         shared = UngatedMLPScratch.allocate(
+             tokens,
+             hidden,
+@@ -323,8 +386,11 @@ class LatentMoEScratch:
+             buffers=shared_buffers,
+             allocate_w2_mx=allocate_w2_mx,
+             allocate_intermediate=allocate_intermediate,
++            output=None if fused is None else fused.local_shared,
+         )
+-        reduced_shared_output = shared.output if world_size == 1 else make_shared((tokens, hidden), torch.bfloat16)
++        reduced_shared_output = shared.output
++        if world_size > 1:
++            reduced_shared_output = fused.reduced_shared if fused else make_shared((tokens, hidden), torch.bfloat16)
+         return cls(
+             router_logits=make_routed((tokens, moe.num_experts), torch.float32),
+             routes=RouterScratch.allocate(
+@@ -341,6 +407,7 @@ class LatentMoEScratch:
+             routed_output=make_routed((tokens, hidden), torch.bfloat16),
+             shared=shared,
+             reduced_shared_output=reduced_shared_output,
++            fused=fused,
+             tiered_local_ids=(
+                 make_routed((tokens, moe.num_experts_per_tok), torch.int32) if allocate_tiered_scratch else None
+             ),
+@@ -355,16 +422,19 @@ class LatentMoEScratch:
+     def rows(self, tokens: int) -> LatentMoEScratch:
+         if type(tokens) is not int or not 0 < tokens <= self.router_logits.shape[0]:
+             raise ValueError("LatentMoEScratch rows exceed allocated capacity")
++        fused = None if self.fused is None else self.fused.rows(tokens)
++        shared = self.shared.rows(tokens)
+         return LatentMoEScratch(
+             router_logits=self.router_logits[:tokens],
+             routes=self.routes.rows(tokens),
+             latent=self.latent[:tokens],
+-            expert_out=self.expert_out[:tokens],
+-            reduced_expert_out=self.reduced_expert_out[:tokens],
++            expert_out=fused.local_latent if fused else self.expert_out[:tokens],
++            reduced_expert_out=fused.reduced_latent if fused else self.reduced_expert_out[:tokens],
+             normed_latent=self.normed_latent[:tokens],
+             routed_output=self.routed_output[:tokens],
+-            shared=self.shared.rows(tokens),
+-            reduced_shared_output=self.reduced_shared_output[:tokens],
++            shared=replace(shared, output=fused.local_shared) if fused else shared,
++            reduced_shared_output=fused.reduced_shared if fused else self.reduced_shared_output[:tokens],
++            fused=fused,
+             tiered_local_ids=None if self.tiered_local_ids is None else self.tiered_local_ids[:tokens],
+             tiered_local_weights=None if self.tiered_local_weights is None else self.tiered_local_weights[:tokens],
+             tiered_prefill_acc=None if self.tiered_prefill_acc is None else self.tiered_prefill_acc[:tokens],
+diff --git a/hyperflare_recipes/recipes/mistral5/mtp.py b/hyperflare_recipes/recipes/mistral5/mtp.py
+index e393de2..b6c1817 100644
+--- a/hyperflare_recipes/recipes/mistral5/mtp.py
++++ b/hyperflare_recipes/recipes/mistral5/mtp.py
+@@ -82,6 +82,7 @@ from .localspark import (
+     _write_local_ring_kv_kernel,
+ )
+ from .mlp import PreparedUngatedMLP, UngatedMLPScratch, w2_weight_supports_fused_mxfp8
++from .moe import FusedMoEScratch
+ from .pool import SparseMQACacheView
+ from .weights import LatentMoEWeights, MTPWeights, RoutedMXFP4Weights
+ 
+@@ -1542,6 +1543,7 @@ class _MTPLane(_MTPCacheWriteLane):
+         activation_mode: str,
+         name: str,
+         context: ContextParallel | None = None,
++        fused_moe: FusedMoEScratch | None = None,
+     ) -> None:
+         self.mode = mode
+         self.max_pages = max_pages
+@@ -1732,12 +1734,20 @@ class _MTPLane(_MTPCacheWriteLane):
+             device=device,
+         )
+         self.latent_in = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
+-        self.routed_latent = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
+-        self.local_routed_latent = (
+-            torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
+-            if self._use_disjoint_reduce
+-            else self.routed_latent
+-        )
++        self.fused_moe = fused_moe
++        if fused_moe is not None:
++            if (
++                not self._use_disjoint_reduce or mode != "decode" or shard.world_size != 2
++                or getattr(prepared_experts, "_is_offloaded_layer_scales", False)
++            ):
++                raise ValueError("fused MTP MoE requires a resident TP2 decode lane with disjoint reduction output")
++            self.routed_latent = fused_moe.reduced_latent
++            self.local_routed_latent = fused_moe.local_latent
++        else:
++            self.routed_latent = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
++            self.local_routed_latent = (
++                torch.zeros_like(self.routed_latent) if self._use_disjoint_reduce else self.routed_latent
++            )
+         self.routed_normed = torch.zeros((rows, latent_dim), dtype=torch.bfloat16, device=device)
+         self.routed_out = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+         self.shared_scratch = UngatedMLPScratch.allocate(
+@@ -1745,6 +1755,7 @@ class _MTPLane(_MTPCacheWriteLane):
+             dim,
+             shared_inter,
+             device,
++            output=None if fused_moe is None else fused_moe.local_shared,
+             allocate_w2_mx=(
+                 workspace is not None
+                 and w2_weight_supports_fused_mxfp8(weights.ffn.shared_experts.w2, device, shared_inter)
+@@ -1756,11 +1767,11 @@ class _MTPLane(_MTPCacheWriteLane):
+                 )
+             ),
+         )
+-        self.reduced_shared_out = (
+-            torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+-            if self._use_disjoint_reduce
+-            else self.shared_scratch.output
+-        )
++        self.reduced_shared_out = self.shared_scratch.output
++        if fused_moe is not None:
++            self.reduced_shared_out = fused_moe.reduced_shared
++        elif self._use_disjoint_reduce:
++            self.reduced_shared_out = torch.zeros_like(self.shared_scratch.output)
+         self.output_hidden = torch.zeros((rows, dim), dtype=torch.bfloat16, device=device)
+ 
+         self.wo_proj = prepare_projection(
+@@ -2687,7 +2698,11 @@ class _MTPLane(_MTPCacheWriteLane):
+                 )
+             else:
+                 self.routed_experts(self.latent_in, self.topk_ids, self.topk_weights)
+-        self._reduce(self.local_routed_latent, self.routed_latent)
++        if self.fused_moe is not None:
++            self.shared_mlp(self.normed)
++            self._reduce(self.fused_moe.local, self.fused_moe.reduced)
++        else:
++            self._reduce(self.local_routed_latent, self.routed_latent)
+         launch_triton(
+             _rms_norm_kernel,
+             self._rms_latent_prog,
+@@ -2703,7 +2718,7 @@ class _MTPLane(_MTPCacheWriteLane):
+         )
+         self.up_proj(self.routed_normed)
+ 
+-        if early_tiered_demand is None:
++        if early_tiered_demand is None and self.fused_moe is None:
+             self.shared_mlp(self.normed)
+             self._reduce(self.shared_scratch.output, self.reduced_shared_out)
+ 
+@@ -2779,6 +2794,7 @@ class PreparedMistral5MTP:
+         prefill_compute_logits: bool = True,
+         name: str = "mistral5.mtp",
+         context: ContextParallel | None = None,
++        fused_moe: dict[int, FusedMoEScratch] | None = None,
+     ) -> None:
+         if config.mtp is None:
+             raise ValueError("Mistral5Config does not declare an MTP drafter")
+@@ -2913,6 +2929,7 @@ class PreparedMistral5MTP:
+                 activation_mode=activation_mode,
+                 name=lane_name,
+                 context=context,
++                fused_moe=None if fused_moe is None else fused_moe.get(cap),
+             )
+         self._decode = self._decode_lanes[decode_caps[-1]]
+ 
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index 1520b01..f917edf 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -994,9 +994,9 @@ RECIPE = Recipe(
+         _flash_checkpoint("nemochonk-flash"),
+         _flash_checkpoint("mistral5-flash"),
+         _flash_pruned_checkpoint("nemochonk-flash-pruned-mxfp4"),
+-        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4"),
++        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4-moe-v1"),
+         replace(
+-            _flash_pruned_checkpoint("mistral5-flash-unbound"),
++            _flash_pruned_checkpoint("mistral5-flash-unbound-moe-v1"),
+             repository=_FLASH_UNBOUND_REPO,
+             revision=_FLASH_UNBOUND_REVISION,
+             stored_bytes=_FLASH_UNBOUND_STORED_BYTES,
