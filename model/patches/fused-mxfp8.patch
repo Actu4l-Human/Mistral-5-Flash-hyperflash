@@ -1,0 +1,355 @@
+Subject: [PATCH] Fuse routed MXFP8 activation packing in bound Mistral 5 TP2 prefill
+
+Adapted for the pinned 0.8.0 exporter from Flare community contributors:
+https://github.com/local-inference-lab/hyperflare-blackwell-recipes/pull/816
+https://github.com/local-inference-lab/hyperflare-blackwell-recipes/pull/817
+SPDX-License-Identifier: Apache-2.0
+
+Keep the selected packed GEMM, including A16 fallbacks, and reproduce the
+TorchOrderNorm reduction before the existing BF16-to-MXFP8 epilogue.
+
+diff --git a/hyperflare_recipes/recipes/mistral5/decoder.py b/hyperflare_recipes/recipes/mistral5/decoder.py
+index 494ea31..f57d4d9 100644
+--- a/hyperflare_recipes/recipes/mistral5/decoder.py
++++ b/hyperflare_recipes/recipes/mistral5/decoder.py
+@@ -24,6 +24,7 @@ from hyperflare_recipes.components.steering import LayerSteeringV2, project_subs
+ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+ from ignition.preparation.scratch import ScratchArena
+ from ignition.preparation.triton import launch_triton, prepare_triton
++from ignition.preparation.tuning import register_finalizer
+ 
+ from .attention import PreparedSparseMQA, SparseMQAMetadata, SparseMQAScratch
+ from .config import FusedBlockSpec, Mistral5Config
+@@ -37,7 +38,7 @@ from .gdp import (
+     run_gdp_multi_layer_commit,
+ )
+ from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights, w2_weight_supports_fused_mxfp8
+-from .moe import LatentMoEScratch, PreparedLatentMoE
++from .moe import LatentMoEScratch, PreparedLatentMoE, _prefill_mx_view
+ from .pool import PAGE_TOKENS, Mistral5StatePool
+ from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights
+ from .wide_residual import (
+@@ -674,6 +675,8 @@ class PreparedMistral5Decoder:
+     and joins before the latent-width routed all-reduce on the main stream.
+     """
+ 
++    _shortcut_mx: MXFP8Activation | None = None
++
+     def __init__(
+         self,
+         weights: Mistral5Weights,
+@@ -917,11 +920,27 @@ class PreparedMistral5Decoder:
+         if num_blocks == 0:
+             raise ValueError("Mistral5Weights must contain at least one decoder block")
+ 
++        # final_hidden is written only after the last side-stream join. Never overlay mixer or FFN scratch.
++        prefill_mx = (
++            mode == "prefill" and self.world_size == 2 and self.device.type == "cuda"
++            and self.tokens >= 128 and use_fused_mxfp8 and not has_tiered_moe and config.dim % 128 == 0
++        )
++        if prefill_mx:
++            self._shortcut_mx = _prefill_mx_view(self.scratch.final_hidden)
++        shortcut_reads = {}
++
++        def prepare_read(index, *args, **kwargs):
++            norm = kwargs["norm_weight_2"]
++            if prefill_mx and kwargs["read_logit_2"] is not None and norm is not None and norm.dtype == torch.bfloat16:
++                shortcut_reads[index] = PreparedWideWriteDualRead(*args, **kwargs, emit_mxfp8_2=True)
++            return PreparedWideWriteDualRead(*args, **kwargs, emit_mxfp8_2=False)
++
+         first_block = weights.blocks[0]
+         first_sc_logit, first_sc_norm = _block_shortcut_read(first_block)
+         self._first_emit_mixer_mxfp8 = _block_mixer_emit_mxfp8(first_block)
+         self._first_has_shortcut = first_sc_logit is not None
+-        self.entry_read = PreparedWideWriteDualRead(
++        self.entry_read = prepare_read(
++            0,
+             self.scratch.streams,
+             first_block.attention_connection.read_logit,
+             first_block.attention_norm,
+@@ -933,7 +952,6 @@ class PreparedMistral5Decoder:
+             norm_weight_2=first_sc_norm,
+             eps_2=eps,
+             store_normed_2=True,
+-            emit_mxfp8_2=False,
+         )
+ 
+         mqa_mode = "prefill" if mode in ("prefill", "mixed") else "decode"
+@@ -1155,7 +1173,8 @@ class PreparedMistral5Decoder:
+                 end_update = self.scratch.gdp.reduced_output if spec.is_gdp else self.scratch.sparse_mqa.reduced_output
+                 end_extra = None
+ 
+-            end_write_next_read = PreparedWideWriteDualRead(
++            end_write_next_read = prepare_read(
++                idx + 1,
+                 self.scratch.streams,
+                 next_read_logit_1,
+                 next_norm_1,
+@@ -1171,7 +1190,6 @@ class PreparedMistral5Decoder:
+                 norm_weight_2=next_sc_norm,
+                 eps_2=eps,
+                 store_normed_2=True,
+-                emit_mxfp8_2=False,
+             )
+             prepared_blocks.append(
+                 _PreparedBlock(
+@@ -1193,6 +1211,24 @@ class PreparedMistral5Decoder:
+             )
+ 
+         self.blocks: tuple[_PreparedBlock, ...] = tuple(prepared_blocks)
++        if prefill_mx:
++            # Reuse the former BF16 norm output, separate from both the all-reduce and shortcut input.
++            routed_mx = (
++                _prefill_mx_view(self.scratch.moe.normed_latent) if config.moe.expert_latent_dim % 512 == 0 else None
++            )
++
++            def bind_prefill():
++                for index, block in enumerate(self.blocks):
++                    if block.moe is None:
++                        continue
++                    shortcut = self._shortcut_mx if index in shortcut_reads else None
++                    if block.moe.bind_prefill_mxfp8(shortcut, routed_mx):
++                        if index == 0:
++                            self.entry_read = shortcut_reads[index]
++                        else:
++                            self.blocks[index - 1].end_write_next_read = shortcut_reads[index]
++
++            register_finalizer(session, bind_prefill)
+         self.gdp_block_indices = tuple(gdp_block_indices)
+         self.gdp_verify_plan = gdp_verify_plan
+         if gdp_block_indices:
+@@ -1302,6 +1338,7 @@ class PreparedMistral5Decoder:
+             out_1=scratch.mixer_in,
+             mxfp8_out_1=scratch.mixer_mx if self._first_emit_mixer_mxfp8 else None,
+             out_2=scratch.shortcut_in if self._first_has_shortcut else None,
++            mxfp8_out_2=self._shortcut_mx,
+         )
+         assert mixer_in is not None
+         shortcut_in = None if second is None else second[0]
+@@ -1317,6 +1354,8 @@ class PreparedMistral5Decoder:
+                 assert block.moe is not None and shortcut_in is not None
+                 if block.routed_task is not None:
+                     side_inputs = [shortcut_in, meta.gdp.num_tokens]
++                    if second[1] is not None:
++                        side_inputs.extend(second[1].bases)
+                     side_outputs = [
+                         scratch.moe.expert_out if block.moe.has_routed_collective else scratch.moe.routed_output
+                     ]
+@@ -1391,7 +1430,7 @@ class PreparedMistral5Decoder:
+                 end_extra = None
+ 
+             out_1_dst = scratch.final_hidden if idx == last_idx else scratch.mixer_in
+-            streams, (next_in, next_mx), next_second = block.end_write_next_read(
++            streams, (next_in, next_mx), second = block.end_write_next_read(
+                 streams,
+                 end_update,
+                 extra_update=end_extra,
+@@ -1399,11 +1438,12 @@ class PreparedMistral5Decoder:
+                 out_1=out_1_dst,
+                 mxfp8_out_1=scratch.mixer_mx if block.next_emit_mixer_mxfp8 else None,
+                 out_2=scratch.shortcut_in if block.next_has_shortcut else None,
++                mxfp8_out_2=self._shortcut_mx,
+             )
+             assert next_in is not None
+             mixer_in = next_in
+             mixer_mx = next_mx
+-            shortcut_in = None if next_second is None else next_second[0]
++            shortcut_in = None if second is None else second[0]
+ 
+         final_hidden = mixer_in
+         if meta.logit_row_indices is not None:
+diff --git a/hyperflare_recipes/recipes/mistral5/moe.py b/hyperflare_recipes/recipes/mistral5/moe.py
+index 5120c84..0896f11 100644
+--- a/hyperflare_recipes/recipes/mistral5/moe.py
++++ b/hyperflare_recipes/recipes/mistral5/moe.py
+@@ -13,16 +13,17 @@ import triton.language as tl
+ from b12x.preparation import PreparationSession
+ 
+ from hyperflare_recipes.components.collectives import PreparedAllReduce
+-from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
++from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection, prepare_projection
+ from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
+ from hyperflare_recipes.components.rms_norm import PreparedTorchRMSNorm
+-from ignition.preparation.scratch import ScratchArena
++from ignition.preparation.scratch import ScratchArena, scratch_views
+ from ignition.preparation.tensor_metadata import record_numeric_tensor
+ from ignition.preparation.triton import launch_triton, prepare_triton
+ 
+ from .config import MoEConfig
+-from .mlp import PreparedUngatedMLP, UngatedMLPScratch
++from .mlp import PreparedUngatedMLP, UngatedMLPScratch, w2_weight_supports_fused_mxfp8
+ from .weights import LatentMoEWeights
++from .wide_residual import MXFP8Activation, _rms_norm_and_store, _store_padded_mxfp8_row
+ 
+ _INT64_MIN = tl.constexpr(-(2**63))
+ 
+@@ -261,6 +262,92 @@ class _PreparedLogitBiasRouter:
+         return None
+ 
+ 
++@triton.jit
++def _torch_order_sum_sq(x_ptr, WIDTH: tl.constexpr):
++    # Match b12x.norm.torch_rmsnorm.TorchOrderNorm, not a block-32 quantizer reduction.
++    sums = tl.full((128,), 0.0, tl.float32)
++    for start in tl.static_range(0, WIDTH, 512):
++        x = tl.load(x_ptr + start + tl.arange(0, 512)).to(tl.float32)
++        even, odd = tl.split(tl.reshape(x, (128, 2, 2)))
++        x0, x2 = tl.split(even)
++        x1, x3 = tl.split(odd)
++        sums = tl.fma(x0, x0, sums)
++        sums = tl.fma(x1, x1, sums)
++        sums = tl.fma(x2, x2, sums)
++        sums = tl.fma(x3, x3, sums)
++    for stage in tl.static_range(5):
++        lanes = tl.reshape(sums, (4, 2, 16 >> stage))
++        lo, hi = tl.split(tl.permute(lanes, (0, 2, 1)))
++        sums = lo + hi
++    warp01, warp23 = tl.split(tl.trans(tl.reshape(sums, (2, 2))))
++    return tl.sum(warp01 + warp23, axis=0)
++
++
++@triton.jit(do_not_specialize=["tokens"])
++def _routed_norm_mxfp8_kernel(x, w, q, sf, mma, tokens, eps, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
++    row = tl.program_id(0).to(tl.int64)
++    if row >= tokens:
++        _store_padded_mxfp8_row(mma, row, WIDTH // 128, BLOCK // 32)
++        return
++    base = x + row * WIDTH
++    sum_sq = _torch_order_sum_sq(base, WIDTH)
++    cols = tl.arange(0, BLOCK)
++    values = tl.load(base + cols, mask=cols < WIDTH, other=0.0)
++    # The wide epilogue rounds the affine result to BF16 before computing amax and packing E4M3.
++    _rms_norm_and_store(
++        values, w, x, q, sf, mma, row, cols, cols < WIDTH, 0, eps,
++        WIDTH, BLOCK, WIDTH // 128, False, True, sum_sq,
++    )
++
++
++def _prepare_routed_norm_mxfp8(source, weight, mx, eps):
++    tokens, width = source.shape
++    return prepare_triton(
++        _routed_norm_mxfp8_kernel,
++        (source, weight, *mx.bases, tokens, float(eps)),
++        (triton.cdiv(tokens, 128) * 128, 1, 1),
++        WIDTH=width, BLOCK=triton.next_power_of_2(width), num_warps=4, enable_fp_fusion=False,
++    )
++
++
++def _prefill_mx_view(buffer: torch.Tensor) -> MXFP8Activation:
++    from b12x.quantization import mxfp8
++
++    shapes = mxfp8.dense_rows_storage_shapes(*buffer.shape)
++    values, rows, mma = scratch_views(buffer.view(torch.uint8).view(-1), shapes)
++    return MXFP8Activation(values.view(torch.float8_e4m3fn), rows, mma)
++
++
++def _bind_packed_mxfp8(projection, mx: MXFP8Activation):
++    """Bypass only the chosen packed plan's activation quantizer. Never retune or promote A16."""
++    from b12x._lib.dense_gemm.buffers import _cached_alpha_one
++    from b12x.preparation.types import require_prepared
++
++    if not isinstance(projection, QuantizedProjection) or not w2_weight_supports_fused_mxfp8(
++        projection.weight, mx.values.device, mx.values.shape[1]
++    ):
++        return None
++    state = require_prepared(projection.plan, "gemm.blockscaled_precision", mx.values.device)
++    if state.config.mode != "quantized":
++        return None
++    rows = mx.as_mxfp8_rows()
++    packed = projection.weight.weight
++    lhs = rows.values.unsqueeze(-1), rows.scale_mma
++    rhs = packed.values.unsqueeze(-1), packed.scale_mma
++    alpha = _cached_alpha_one(mx.values.device)
++    _, _, partial_start, end = state.offsets
++
++    def project(output=None):
++        target = projection.output if output is None else output
++        state.dense.run(
++            lhs, rhs, out=target.unsqueeze(-1), alpha=alpha,
++            split_k_workspace=projection.workspace[partial_start:end].view(torch.float32),
++        )
++        return target
++
++    return project
++
++
+ @dataclass(frozen=True)
+ class LatentMoEScratch:
+     """Caller-owned graph scratch reusable across serialized Shortcut Latent MoE layers."""
+@@ -563,6 +650,19 @@ class PreparedLatentMoE:
+         )
+         self._routed_functional = False
+         self._shared_functional = False
++        self._prefill_down = self._prefill_up = self._prefill_norm = None
++
++    def bind_prefill_mxfp8(self, shortcut_mx: MXFP8Activation | None, routed_mx: MXFP8Activation | None) -> bool:
++        """Bind only fixed-address prefill after the projection precision race."""
++        if shortcut_mx is not None:
++            self._prefill_down = _bind_packed_mxfp8(self.proj_down, shortcut_mx)
++        if routed_mx is not None and self.routed_norm is not None:
++            self._prefill_up = _bind_packed_mxfp8(self.proj_up, routed_mx)
++            if self._prefill_up is not None:
++                self._prefill_norm = _prepare_routed_norm_mxfp8(
++                    self.scratch.reduced_expert_out, self.routed_norm.weight, routed_mx, self.routed_norm.eps
++                )
++        return self._prefill_down is not None
+ 
+     @property
+     def has_routed_collective(self) -> bool:
+@@ -652,7 +752,10 @@ class PreparedLatentMoE:
+                     prefill_acc=self.scratch.tiered_prefill_acc,
+                 )
+         else:
+-            self.proj_down(shortcut_source)
++            if self._prefill_down is None:
++                self.proj_down(shortcut_source)
++            else:
++                self._prefill_down()
+             local = self.experts()
+         if output is not None and output is not local:
+             output.copy_(local)
+@@ -667,6 +770,9 @@ class PreparedLatentMoE:
+     ) -> torch.Tensor:
+         """All-reduce (if TP > 1), normalize, and up-project routed latent outputs."""
+         reduced = local_latent if self.routed_all_reduce is None else self.routed_all_reduce(local_latent)
++        if self._prefill_up is not None:
++            self._prefill_norm()
++            return self._prefill_up(output)
+         normed = reduced if self.routed_norm is None else self.routed_norm(reduced)
+         return self.proj_up(normed) if output is None else self.proj_up(normed, output=output)
+ 
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index 1520b01..3b9287e 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -994,9 +994,9 @@ RECIPE = Recipe(
+         _flash_checkpoint("nemochonk-flash"),
+         _flash_checkpoint("mistral5-flash"),
+         _flash_pruned_checkpoint("nemochonk-flash-pruned-mxfp4"),
+-        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4"),
++        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4-mx-v1"),
+         replace(
+-            _flash_pruned_checkpoint("mistral5-flash-unbound"),
++            _flash_pruned_checkpoint("mistral5-flash-unbound-mx-v1"),
+             repository=_FLASH_UNBOUND_REPO,
+             revision=_FLASH_UNBOUND_REVISION,
+             stored_bytes=_FLASH_UNBOUND_STORED_BYTES,
+diff --git a/hyperflare_recipes/recipes/mistral5/wide_residual.py b/hyperflare_recipes/recipes/mistral5/wide_residual.py
+index 75ad6f4..08e501c 100644
+--- a/hyperflare_recipes/recipes/mistral5/wide_residual.py
++++ b/hyperflare_recipes/recipes/mistral5/wide_residual.py
+@@ -223,11 +223,13 @@ def _rms_norm_and_store(
+     K_TILES: tl.constexpr,
+     STORE_NORMED: tl.constexpr,
+     QUANTIZE: tl.constexpr,
++    sum_sq=None,
+ ):
+     w = tl.load(weight_ptr + cols, mask=mask, other=0.0)
+     # Round stream mixture to weight dtype before RMSNorm to match norm(read(streams)).
+     x = mix.to(w.dtype).to(tl.float32)
+-    variance = libdevice.div_rn(tl.sum(x * x, axis=0), tl.full([], HIDDEN_SIZE, tl.float32))
++    total = tl.sum(x * x, axis=0) if sum_sq is None else sum_sq
++    variance = libdevice.div_rn(total, tl.full([], HIDDEN_SIZE, tl.float32))
+     out = (x * libdevice.rsqrt(variance + eps) * w.to(tl.float32)).to(w.dtype)
+     if STORE_NORMED:
+         tl.store(out_ptr + row * out_row_stride + cols, out, mask=mask)
