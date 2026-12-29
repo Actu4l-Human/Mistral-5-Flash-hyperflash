@@ -5,6 +5,11 @@ model_export_plan() {
   verified_hub="$HF_CACHE/hyperflare-$STACK_NAME/verified"
   view="$verified_hub/$relative"
   orbit_recipe=$orbit_alias
+  # This plan requires 106.7 GiB plus 1 GiB of planner headroom, including after checkpoint reads.
+  if [[ $VISION == 1 && $PARALLEL == 2 && $MTP_DRAFT_TOKENS == 3 && $PREFILL_CHUNK_SIZE == 3136 &&
+        $COMPILE_FORWARDS == 0 && $PACK_LM_HEAD == 1 ]]; then
+    export ORBIT_MIN_AVAILABLE_GIB=108
+  fi
   export_args=(--expert-scale-compression csf --prefill-chunk-size "$PREFILL_CHUNK_SIZE")
   if [[ $COMPILE_FORWARDS == 0 ]]; then
     export_args+=(--no-compile)
@@ -44,6 +49,6 @@ model_verify_assets() {
 
 model_kernel_cache() {
   local suffix=
-  if [[ $ORDERED_DSA == 1 ]]; then suffix=-ordered-v2; fi
+  if [[ $recipe_variant != default ]]; then suffix="-$recipe_variant"; fi
   printf 'kernels-%s-tp2%s\n' "${STACK_RELEASE//./}" "$suffix"
 }

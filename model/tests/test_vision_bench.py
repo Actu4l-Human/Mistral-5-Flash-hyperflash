@@ -25,6 +25,16 @@ class VisionBenchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'coffee.png'):
                 bench.photo(path)
 
+    @unittest.skipUnless(find_spec('PIL'), 'PNG validation needs Pillow')
+    def test_merged_tokens_use_28_pixel_blocks(self):
+        from PIL import Image
+
+        for size, expected in [((420, 140), 75), ((256, 256), 100), ((3080, 1540), 1540), ((1, 15400), 55)]:
+            with self.subTest(size=size):
+                image = bench.png(Image.new('RGB', size, 'blue'))
+                case = bench.Case('size', str(size), bench.OPEN, 'blue', image)
+                self.assertEqual(bench.expected_image_tokens(case), expected)
+
     def test_reject_unavailable_sampling_instead_of_measuring_the_default(self):
         meta = {'sampling_defaults': {'temperature': 1.0, 'top_k': -1},
                 'sampling_ranges': {'temperature': None, 'top_k': None}}

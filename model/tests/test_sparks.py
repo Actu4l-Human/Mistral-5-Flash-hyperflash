@@ -81,6 +81,19 @@ class SparkLaunch(unittest.TestCase):
                     self.assertTrue(marker.endswith(suffix), marker)
                     self.assertIn(marker, next(line for line in lines if 'orbit run' in line))
 
+    def test_combined_export_admits_planner_headroom_without_raising_load_floor(self):
+        plan = ('source ./scripts/config.sh start; source ./model/prepare.sh; '
+                'echo "$ORBIT_MIN_AVAILABLE_GIB"; hub="$HF_CACHE/hub"; model_export_plan; '
+                'printenv ORBIT_MIN_AVAILABLE_GIB')
+        combined = dict(PARALLEL='2', VISION='1', MTP_DRAFT_TOKENS='3', PREFILL_CHUNK_SIZE='3136',
+                        COMPILE_FORWARDS='0', PACK_LM_HEAD='1')
+        for settings, floors in ((combined, [106, 108]), (combined | {'FLASH_EXPERIMENT': 'short-v1'}, [106, 108]),
+                                 (combined | {'MTP_DRAFT_TOKENS': '0'}, [104, 104]), ({}, [104, 104])):
+            with self.subTest(settings=settings):
+                result = subprocess.check_output(['bash', '-euc', plan], cwd=ROOT, text=True,
+                                                 env=self.env | settings)
+                self.assertEqual([int(value) for value in result.splitlines()], floors)
+
     def test_ordered_dsa_uses_separate_exporter_and_kernel_cache(self):
         plan = ('source ./scripts/config.sh start; source ./model/prepare.sh; '
                 'echo "$exporter_component"; model_kernel_cache')
@@ -93,6 +106,39 @@ class SparkLaunch(unittest.TestCase):
                 result = subprocess.check_output(['bash', '-euc', plan], cwd=ROOT, text=True,
                                                  env=self.env | settings)
                 self.assertEqual(result.splitlines(), [exporter, cache])
+
+    def test_experimental_exports_cannot_reuse_another_recipe_or_core(self):
+        plan = ('source ./scripts/config.sh start; source ./model/prepare.sh; '
+                'echo "$exporter_component"; model_kernel_cache')
+        for variant in ('moe-v1', 'state-v1', 'short-v1', 'embed-v1', 'mx-v1'):
+            settings = dict(FLASH_EXPERIMENT=variant, MTP_DRAFT_TOKENS='3', VISION='1',
+                            COMPILE_FORWARDS='0', PACK_LM_HEAD='1', PREFILL_CHUNK_SIZE='3136')
+            with self.subTest(variant=variant):
+                result = subprocess.check_output(['bash', '-euc', plan], cwd=ROOT, text=True,
+                                                 env=self.env | settings)
+                self.assertEqual(result.splitlines(), [f'exporter-0.8.0-{variant}', f'kernels-080-tp2-{variant}'])
+                for profile, alias in (('control', 'mistral5-flash-pruned-mxfp4'), ('unbound', 'mistral5-flash-unbound')):
+                    trial = self.launch('--dry-run', '--parallel', '2', FLARE_PROFILE=profile, **settings)
+                    self.assertEqual(trial.returncode, 0, trial.stderr)
+                    self.assertIn(f'orbit prepare {alias}-{variant} ', trial.stdout)
+                    lines = trial.stdout.splitlines()
+                    marker = next(line.split(' in ')[-1] for line in lines if 'Would record' in line)
+                    self.assertTrue(marker.endswith(f'mtp3-v1-p2-c3136-no-compile-bf12-{variant}.path'), marker)
+                    self.assertIn(marker, next(line for line in lines if 'orbit run' in line))
+
+    def test_experiment_rejects_mixed_or_ambiguous_core_selection(self):
+        for settings in (dict(FLASH_EXPERIMENT='moe-v1,mx-v1'), dict(FLASH_EXPERIMENT='unknown'),
+                         dict(FLASH_EXPERIMENT='short-v1', ORDERED_DSA='1'),
+                         dict(FLASH_EXPERIMENT='state-v1', FLARE_CORE='/trusted/unmodified.safetensors')):
+            with self.subTest(settings=settings):
+                result = self.launch('--dry-run', **settings)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('orbit prepare', result.stdout)
+                self.assertNotIn('orbit run', result.stdout)
+
+        trial = self.launch('--dry-run', '--core', '/trusted/baseline.safetensors', FLASH_EXPERIMENT='short-v1')
+        self.assertNotEqual(trial.returncode, 0)
+        self.assertIn('omit --core', trial.stderr)
 
     def test_direct_capture_never_reuses_compiled_profile(self):
         settings = dict(MTP_DRAFT_TOKENS='3', VISION='1', PARALLEL='2')
@@ -143,6 +189,27 @@ class SparkLaunch(unittest.TestCase):
                 result = self.launch('--dry-run', **settings)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn('orbit prepare', result.stdout)
+
+    def test_restricted_restart_cannot_stop_a_reclaim_dependent_group(self):
+        state = Path(self.env['STATE_DIR'])
+        state.mkdir(mode=0o700)
+        record = state / 'service.json'
+        record.write_text('{}')
+
+        def restricted(*args, peer='peer'):
+            return subprocess.run(['setpriv', '--no-new-privs', './start.sh', *args], cwd=ROOT,
+                                  text=True, capture_output=True, env=self.env | {'ORBIT_RECLAIM_PEER': peer})
+
+        blocked = restricted('restart')
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn('NoNewPrivs', blocked.stderr)
+        self.assertFalse((state / 'prepare.lock').exists())
+        self.assertEqual(record.read_text(), '{}')
+        preview = restricted('restart', '--dry-run')
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn('orbit run', preview.stdout)
+        for allowed in (restricted(), restricted('restart', peer='')):
+            self.assertIn('orbit.toml', allowed.stderr)
 
     def test_unpaired_and_wrong_size_clusters_fail_before_install(self):
         path = self.home / '.config/flare/orbit.toml'

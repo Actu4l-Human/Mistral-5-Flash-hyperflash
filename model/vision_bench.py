@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import io
 import json
+import math
 from pathlib import Path
 import random
 import secrets
@@ -251,8 +252,19 @@ def check_sampling(metadata, temperature, top_k):
             raise ValueError(f'{key}={value} would be clamped by this core')
 
 
+def expected_image_tokens(case):
+    from PIL import Image
+
+    with Image.open(io.BytesIO(case.image)) as im:
+        ratio = max(im.width / 1540, im.height / 1540)
+        w, h = ((max(1, round(im.width / ratio)), max(1, round(im.height / ratio)))
+                if ratio > 1 else im.size)
+    return math.ceil(w / 28) * math.ceil(h / 28)
+
+
 def ask(case, model, seed, salt, replay, temperature, top_k, max_tokens):
     mime = 'jpeg' if case.image.startswith(b'\xff\xd8') else 'png'
+    expected_tokens = expected_image_tokens(case)
     url = f'data:image/{mime};base64,' + base64.b64encode(case.image).decode('ascii')
     parts = [{'type': 'image_url', 'image_url': {'url': url}}, {'type': 'text', 'text': case.prompt}]
     with qualify.client.using_key(''):
@@ -261,6 +273,8 @@ def ask(case, model, seed, salt, replay, temperature, top_k, max_tokens):
                                 chat_template_kwargs={}, timeout=90, cache_salt=salt)
     images = r.usage.get('prompt_tokens_details', {}).get('multimodal_tokens', {}).get('image', 0)
     answer = r.content.strip()
+    if images != expected_tokens:
+        raise RuntimeError(f'{case.category}/{case.name}: expected {expected_tokens} image tokens, got {images}')
     return dict(category=case.category, name=case.name, seed=seed, replay=replay,
                 sha256=hashlib.sha256(case.image).hexdigest(), expected=case.expected, answer=answer[:200],
                 grade=grade(answer, case.expected, r.finish_reason, images), finish=r.finish_reason,

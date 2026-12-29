@@ -24,7 +24,9 @@ def check_round(spec, short_conv, metadata, shared, lengths, emitted, *, copy):
     state.bind_conv_states(cache, index_dtype=torch.int64)
     state.snapshot_history(metadata.initial_state_indices, metadata.num_seqs)
 
-    x = torch.arange(layers * batch * 4 * channels, device=device).view(layers, batch * 4, channels)
+    # Match the packed capacity: Triton's interpreter cannot cast Python range indices in b12x's output-pad loop.
+    tokens = sum(lengths)
+    x = torch.arange(layers * tokens * channels, device=device).view(layers, tokens, channels)
     x = (-1 - x.remainder(127)).to(torch.bfloat16)
     weights = torch.full((channels, 4), 0.125, device=device, dtype=torch.bfloat16)
     output = torch.empty_like(x[0])
@@ -35,7 +37,7 @@ def check_round(spec, short_conv, metadata, shared, lengths, emitted, *, copy):
             metadata.num_tokens, conv, output, CHANNELS=channels, STATE_LENGTH=3, STATE_CAPACITY=6,
             stride_state_slot=conv.stride(0), stride_state_channel=conv.stride(1),
             stride_state_position=conv.stride(2), MAX_SPECULATIVE=3, KERNEL_SIZE=4, DILATION=1,
-            INPUT_ROW_STRIDE=channels, MAX_SEQS=batch, MAX_TOKENS=batch * 4, BLOCK_C=256,
+            INPUT_ROW_STRIDE=channels, MAX_SEQS=batch, MAX_TOKENS=tokens, BLOCK_C=256,
             ROUND_CONV=False,
         )
 
@@ -49,14 +51,14 @@ def check_round(spec, short_conv, metadata, shared, lengths, emitted, *, copy):
         history = expected[:, slot, :, :3].clone()
         if metadata.state_is_fresh[row]:
             history.zero_()
-        tokens = x[:, offset:offset + length].transpose(1, 2)
+        inputs = x[:, offset:offset + length].transpose(1, 2)
         offset += length
         # b12x stages the first token and all following drafts, zero-padding the unused tail.
         expected[:, slot].zero_()
         expected[:, slot, :, :2] = history[:, :, 1:]
-        expected[:, slot, :, 2:2 + length] = tokens
+        expected[:, slot, :, 2:2 + length] = inputs
         # Independent reference: shift the 3-token window once per committed input.
-        for token in tokens[:, :, :emitted[row]].unbind(-1):
+        for token in inputs[:, :, :emitted[row]].unbind(-1):
             history = torch.cat((history[:, :, 1:], token.unsqueeze(-1)), dim=-1)
         expected[:, dst, :, :3] = history
     torch.testing.assert_close(cache, expected, rtol=0, atol=0)

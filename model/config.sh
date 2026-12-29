@@ -5,12 +5,19 @@ case $FLARE_PROFILE in
   control) manifest=model/control.json; orbit_alias=mistral5-flash-pruned-mxfp4 ;;
   *) die 'FLARE_PROFILE must be unbound or control' ;;
 esac
-export ORDERED_DSA=${ORDERED_DSA-0}
+export ORDERED_DSA=${ORDERED_DSA-0} FLASH_EXPERIMENT=${FLASH_EXPERIMENT-}
+case $FLASH_EXPERIMENT in
+  ''|moe-v1|state-v1|short-v1|embed-v1|mx-v1) ;;
+  *) die 'FLASH_EXPERIMENT must be empty or one of moe-v1, state-v1, short-v1, embed-v1, mx-v1' ;;
+esac
 case $ORDERED_DSA in
-  0) exporter_component="exporter-$STACK_RELEASE-default" ;;
-  1) exporter_component="exporter-$STACK_RELEASE-ordered-v2"; orbit_alias+=-ordered-v2 ;;
+  0) recipe_variant=${FLASH_EXPERIMENT:-default} ;;
+  1) [[ -z $FLASH_EXPERIMENT ]] || die 'ORDERED_DSA and FLASH_EXPERIMENT cannot be combined'
+     recipe_variant=ordered-v2 ;;
   *) die 'ORDERED_DSA must be 0 or 1' ;;
 esac
+exporter_component="exporter-$STACK_RELEASE-$recipe_variant"
+if [[ $recipe_variant != default ]]; then orbit_alias+="-$recipe_variant"; fi
 checkpoint=("$launcher_python" -IB tools/checkpoint.py --manifest "$manifest")
 {
   IFS= read -r PINNED_MODEL

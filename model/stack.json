@@ -29,15 +29,32 @@
     "engine_patches": ["patches/hyperflare-prepare-deps.patch"],
     "variants": {
       "default": ["model/patches/unbound-tp2.patch"],
-      "ordered-v2": ["model/patches/unbound-tp2.patch", "model/patches/ordered-dsa.patch"]
+      "ordered-v2": ["model/patches/unbound-tp2.patch", "model/patches/ordered-dsa.patch"],
+      "moe-v1": ["model/patches/unbound-tp2.patch", "model/patches/fused-moe.patch"],
+      "state-v1": ["model/patches/unbound-tp2.patch", "model/patches/mtp-state.patch"],
+      "short-v1": ["model/patches/unbound-tp2.patch", "model/patches/short-dsa.patch"],
+      "embed-v1": ["model/patches/unbound-tp2.patch", "model/patches/shard-embedding.patch"],
+      "mx-v1": ["model/patches/unbound-tp2.patch", "model/patches/fused-mxfp8.patch"]
     },
     "import_check": ["flare_heliopause", "hyperflare_recipes", "ignition", "huggingface_hub"]
   },
-  "deferred_inputs": ["model/patches/ordered-dsa.patch"],
+  "deferred_inputs": [
+    "model/patches/ordered-dsa.patch",
+    "model/patches/fused-moe.patch",
+    "model/patches/mtp-state.patch",
+    "model/patches/short-dsa.patch",
+    "model/patches/shard-embedding.patch",
+    "model/patches/fused-mxfp8.patch"
+  ],
   "inputs": {
     "patches/hyperflare-prepare-deps.patch": "9bdfbf21e5b88854f6fbfea3e6a803066ac3ae1a3e350bb21424afd8562fe78b",
     "model/patches/unbound-tp2.patch": "443a14be0824fcee051c6d21fa1980491d6e0e8f1b8e926652024941e6905616",
     "model/patches/ordered-dsa.patch": "51c4677ecbbe65e4f741becfa83bf4ee260d8f43f053bf4025eac8e01c0e7d7a",
+    "model/patches/fused-moe.patch": "b5567a81f869df35dd6fa34893ca6b5f421bc0a220cf2660d70d368489eb8207",
+    "model/patches/mtp-state.patch": "e522bfe0597ada72be53271d7d920abfa124716ee34b0bd82cda0e6cb721755d",
+    "model/patches/short-dsa.patch": "a9a1b80822417566bfb8442d5c63f3a56a70a2d31ec2497f2774f44377933e29",
+    "model/patches/shard-embedding.patch": "32ea821eda9fa6f52a59b5edbd84067dd504a5e5b68b89586719b7e6cbe9701c",
+    "model/patches/fused-mxfp8.patch": "144a2325c8ff2cf7ee5dcbf9683f9aa70d9dc73140c7259a13a41954084e559b",
     "model/uv.lock": "b22c81534052dd320deb1cb244ea75b2aaeb27b90f810a95bd89e08efb124b2c"
   }
 }

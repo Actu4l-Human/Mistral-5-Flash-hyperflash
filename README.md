@@ -16,7 +16,7 @@ FLARE_PROFILE=control ./start.sh --dry-run
 
 ## Prepare both machines
 
-1. Use the same checkout on both Sparks. Check `free -h`, `df -h` and `rdma link`. Each checkpoint takes about 196 GiB on rank zero. Allow another 184 GiB for the baseline core, plus staging, compiler caches and the worker's payload. Other profiles need their own space. GB10 shares memory with Linux. The launcher checks for 106 GiB `MemAvailable` with vision and MTP together, or 104 GiB otherwise. The Ignition planner can require more during export. Neither check proves that compilation will fit. Do not count swap as available GPU memory.
+1. Use the same checkout on both Sparks. Check `free -h`, `df -h` and `rdma link`. Each checkpoint takes about 196 GiB on rank zero. Allow another 184 GiB for the baseline core, plus staging, compiler caches and the worker's payload. Other profiles need their own space. GB10 shares memory with Linux. To load a signed core, the launcher checks for 106 GiB `MemAvailable` with vision and MTP together, or 104 GiB otherwise. [Preparation can require more](#automatic-memory-reclaim). Neither check proves that compilation will fit. Do not count swap as available GPU memory.
 2. From the checkout root on each host, install the verified ARM64 release, then build the pinned exporter. These steps do not pair agents or change service settings.
 
    ```bash
@@ -49,7 +49,12 @@ FLARE_PROFILE=control ./start.sh --dry-run
 
 To opt in, set `ORBIT_RECLAIM_PEER` in the controller's private `.env` to the second paired hostname. Use a trusted SSH hostname with an existing host key. Both machines need noninteractive permission to write `3` to `/proc/sys/vm/drop_caches` via `sudo -n /usr/bin/tee`. The launcher does not change sudo policy.
 
-Before preparation, after verifying the weights and before starting a new serving group, the launcher checks each Spark's `MemAvailable`. Only a host below its admission floor with no CUDA clients and zero GPU utilization gets one system-wide reclaim of clean file pages and unused kernel caches. This can slow other disk users. If memory is still short, the GPU is busy, or a check fails, launch stops. No timer, swap cycling, process termination or kernel reserve changes are involved. Remove the setting to disable automatic reclaim.
+The launcher checks each Spark's `MemAvailable` before preparation, after verifying the weights and before starting a new serving group. The two-lane vision and MTP-3 profile with 3,136-token chunks, direct capture and BF12 output weights requires 108 GiB for preparation but 106 GiB to load its signed core. Reading the checkpoint can bring a host below the preparation floor again.
+
+At each check, only a host below its floor with no CUDA clients and zero GPU utilization gets one system-wide reclaim of clean file pages and unused kernel caches. This can slow other disk users. If memory is still short, the GPU is busy, or a check fails, launch stops. No timer, swap cycling, process termination or kernel reserve changes are involved. Remove the setting to disable automatic reclaim.
+
+With automatic reclaim enabled, `./start.sh restart` checks the controller's `NoNewPrivs` flag **before stopping the group**. A restricted launcher cannot use `sudo` to reclaim memory if the next launch needs it. Run maintenance from an authorized controller login. Check the launch context with `grep '^NoNewPrivs:' /proc/self/status`. A value of `0` is necessary but does not grant sudo permission. A dry run only previews the commands. Do not split a refused restart into separate stop and start commands.
+
 ## Export and serve from rank zero
 
 ```bash
@@ -90,3 +95,66 @@ Use `python3 -IB model/qualify.py vision`, `python3 -IB model/qualify.py paralle
 For the five-seed vision comparison, use [the expanded benchmark](BENCHMARKS.md#vision-accuracy-comparison). It tests colors, shapes, counting, relative positions, OCR, synthetic screenshots and photographs. The [color diagnostics](BENCHMARKS.md#color-diagnostics) add intensity sweeps, gradients, scenes, swatches, two photographs of blue objects and a lossless 48-image resolution panel. Sampling overrides require a core that explicitly supports them. The quick `vision` probe remains an exact-answer smoke test.
 
 The regular launcher never changes `vm.min_free_kbytes`. On the test machines, kernel tuning required a temporary operator-approved reserve adjustment during export only. See the qualification notes before planning another export.
+
+## Reuse prompts and measure text performance
+
+Keep one private cache salt per conversation. Send the same system prompt, tool definitions and prior turns in the same order. Put changing metadata at the end of the new user turn. The included `tools/conversation.py` does this in memory. `tools/client.py --cache-session FILE` reuses a namespace across invocations, not a transcript. Use a separate file in a directory you own with mode `0700` for each trusted session. Do not share salts across users.
+
+On an idle two-lane server with an unauthenticated loopback API, set `--depth` to the **loaded** draft ceiling. The command checks the ceiling and does not change it.
+
+```bash
+python3 -IB model/text_bench.py --depth 3 --seeds 5
+```
+
+Use `--suite agent` for a lookup and a one-line repair with warm and cold history. Increase `--lines` from 256 for longer prompts. Use `--suite pairs` for serial and simultaneous coding and function-call requests. `--stagger-ms 400` adds a third comparison that defers the tool request. Its pair time includes the delay. Use six seeds to rotate all three submission orders.
+
+Check `event=end` and the failure count before comparing timings. A warm repair must reuse at least the original lookup prompt. The new turn is not part of that requirement. A `cache-mismatch` means the answer passed but reuse did not match the intended workload. Keep misses in your report. The benchmark checks actual stream overlap and server counters. It never runs requested functions or logs completions. See [text results](BENCHMARKS.md#text-and-tool-workloads).
+
+## Test one performance recipe
+
+The signed baseline remains unchanged. `FLASH_EXPERIMENT` selects one new exporter, recipe alias, kernel cache and core marker. Leave it unset for normal operation. Do not combine it with `ORDERED_DSA=1`, `FLARE_CORE` or `--core`.
+
+| `FLASH_EXPERIMENT` | Change to test | CPU check under `model/` |
+|---|---|---|
+| `moe-v1` | Combine eligible routed and shared BF16 reductions for TP2 RoCEnante decode, verification and draft lanes | `check_fused_moe.py` |
+| `state-v1` | Save one convolution history column and recover the other two from the speculative tail. Requires active MTP to exercise rollback. | `check_mtp_state.py` |
+| `short-v1` | Compute the batch gate while packing sparse attention scores on eligible TP2 decode paths, without changing selection | `check_short_dsa.py` |
+| `embed-v1` | Store half the embedding columns per rank and gather the lookup results over RoCE | `check_shard_embedding.py` |
+| `mx-v1` | Pack routed activations during shortcut and latent normalization for eligible MXFP8 prefill projections. Leave A16 plans alone. | `check_fused_mxfp8.py` |
+
+For example, on **both idle hosts**:
+
+```bash
+export FLASH_EXPERIMENT=short-v1
+./model/setup.sh
+exporter=work/tools/exporter-0.8.0-$FLASH_EXPERIMENT
+(
+  set -e
+  export CUDA_VISIBLE_DEVICES=-1 HF_HUB_OFFLINE=1
+  "$exporter/venv/bin/python" -IB model/check_plan.py --experiment "$FLASH_EXPERIMENT" --engine "$exporter/hyperflare" --recipes "$exporter/recipes"
+  "$exporter/venv/bin/python" -IB model/check_short_dsa.py --engine "$exporter/hyperflare" --recipes "$exporter/recipes"
+)
+```
+
+Use the corresponding check from the table for other recipes. To test the prepared kernels on **one idle GPU**, the state, short DSA and MXFP8 checks also accept `--cuda`. These probes do not exercise a two-host export. None of these five variants has been qualified as a serving replacement.
+
+Before preparing an experimental core, use the matching checkout printed by setup on both agents. Keep the same experiment and export settings for preparation and startup. Use direct capture (`COMPILE_FORWARDS=0`) for the MoE and MXFP8 experiments. Their shared buffers have not been checked under forward compilation. Preview with `./start.sh --dry-run`. To return to the baseline, unset `FLASH_EXPERIMENT`, restore the default agent preparation checkouts and use `PREPARE=0` with the original core settings. An environment change cannot modify a signed core.
+
+## Experimental short-context ordering
+
+`ORDERED_DSA=1` selects the `ordered-v2` exporter. When a short decode batch skips the cross-rank score exchange, the GPU sorts the selected local positions and moves `-1` padding to the end. The implementation covers main-model decode, target verification and context-parallel MTP draft decode. The MTP path has not run in an exported live graph. It preserves the selected positions. Prefill, mixed prefill and the global top-k merge are unchanged. Ordering does not guarantee deterministic inference or better color recognition.
+
+On **each idle Spark**, build and check the optional exporter before using it for preparation:
+
+```bash
+ORDERED_DSA=1 ./model/setup.sh
+exporter=work/tools/exporter-0.8.0-ordered-v2
+"$exporter/venv/bin/python" -IB model/check_plan.py --ordered-dsa --engine "$exporter/hyperflare" --recipes "$exporter/recipes"
+"$exporter/venv/bin/python" -IB model/check_dsa.py --engine "$exporter/hyperflare" --recipes "$exporter/recipes"
+```
+
+Use the printed preparation checkout on both agents. The v2 recipe aliases, kernel cache and core marker are separate from the earlier main-only exporter. Set `ORDERED_DSA=1` for preparation and startup. Restore both default preparation checkouts before preparing a default core. The flag cannot change an existing signed core, including one passed explicitly via `FLARE_CORE`.
+
+`check_plan.py` checks the v2 aliases and that the planned configurations use context parallelism without a local MTP window. `check_dsa.py` exercises the merge kernels on one GPU. Neither command builds an MTP lane or runs a two-host export.
+
+To check just the short branch on CPU, prefix the `check_dsa.py` command with `CUDA_VISIBLE_DEVICES=-1 TRITON_INTERPRET=1`. This runs the Triton interpreter with aliased and separate outputs, inactive rows and a reused batch gate. It does not test compiled launches or global merges. The [two-Spark color study](BENCHMARKS.md#ordered-short-decode-and-neutral-colors) used the main-only kernel with speculation off.
