@@ -45,9 +45,9 @@ class SparkLaunch(unittest.TestCase):
         for settings, alias, suffix in (
             ({}, 'mistral5-flash-unbound', '-p2-c512.path'),
             (dict(FLARE_PROFILE='control', ORDERED_DSA='0'), 'mistral5-flash-pruned-mxfp4', '-p2-c512.path'),
-            (dict(ORDERED_DSA='1'), 'mistral5-flash-unbound-ordered', '-p2-c512-ordered-dsa.path'),
+            (dict(ORDERED_DSA='1'), 'mistral5-flash-unbound-ordered-v2', '-p2-c512-ordered-dsa-v2.path'),
             (dict(FLARE_PROFILE='control', ORDERED_DSA='1', COMPILE_FORWARDS='0', PACK_LM_HEAD='1'),
-             'mistral5-flash-pruned-mxfp4-ordered', '-p2-c512-no-compile-bf12-ordered-dsa.path'),
+             'mistral5-flash-pruned-mxfp4-ordered-v2', '-p2-c512-no-compile-bf12-ordered-dsa-v2.path'),
         ):
             with self.subTest(settings=settings):
                 trial = self.launch('--dry-run', '--parallel', '2', **settings)
@@ -58,13 +58,36 @@ class SparkLaunch(unittest.TestCase):
                 self.assertTrue(marker.endswith(suffix), marker)
                 self.assertIn(marker, next(line for line in lines if 'orbit run' in line))
 
+    def test_ordered_vision_mtp_uses_v2_core_for_export_and_start(self):
+        for profile, alias in (('unbound', 'mistral5-flash-unbound-ordered-v2'),
+                               ('control', 'mistral5-flash-pruned-mxfp4-ordered-v2')):
+            for compile_forwards, option, suffix in (
+                ('0', '--no-compile', 'mtp3-v1-p2-c4096-no-compile-ordered-dsa-v2.path'),
+                ('1', '--compile-workers 1', 'mtp3-v1-p2-c4096-ordered-dsa-v2.path'),
+            ):
+                with self.subTest(profile=profile, compile_forwards=compile_forwards):
+                    trial = self.launch('--dry-run', '--parallel', '2', FLARE_PROFILE=profile,
+                                        ORDERED_DSA='1', VISION='1', MTP_DRAFT_TOKENS='3',
+                                        COMPILE_FORWARDS=compile_forwards)
+                    self.assertEqual(trial.returncode, 0, trial.stderr)
+                    lines = trial.stdout.splitlines()
+                    export = next(line for line in lines if 'orbit prepare' in line)
+                    self.assertIn(f'orbit prepare {alias} ', export)
+                    self.assertIn(option, export)
+                    self.assertIn('--mtp-draft-tokens 3 --include-no-mtp', export)
+                    self.assertIn('--image-concurrency 1', export)
+                    marker = next(line.split(' in ')[-1] for line in lines if 'Would record' in line)
+                    self.assertIn(f'core-{profile}-', marker)
+                    self.assertTrue(marker.endswith(suffix), marker)
+                    self.assertIn(marker, next(line for line in lines if 'orbit run' in line))
+
     def test_ordered_dsa_uses_separate_exporter_and_kernel_cache(self):
         plan = ('source ./scripts/config.sh start; source ./model/prepare.sh; '
                 'echo "$exporter_component"; model_kernel_cache')
         for settings, exporter, cache in (
             ({}, 'exporter-0.8.0-default', 'kernels-080-tp2'),
             (dict(ORDERED_DSA='0'), 'exporter-0.8.0-default', 'kernels-080-tp2'),
-            (dict(ORDERED_DSA='1'), 'exporter-0.8.0-ordered', 'kernels-080-tp2-ordered'),
+            (dict(ORDERED_DSA='1'), 'exporter-0.8.0-ordered-v2', 'kernels-080-tp2-ordered-v2'),
         ):
             with self.subTest(settings=settings):
                 result = subprocess.check_output(['bash', '-euc', plan], cwd=ROOT, text=True,

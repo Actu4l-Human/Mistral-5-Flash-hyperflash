@@ -8,7 +8,7 @@ esac
 export ORDERED_DSA=${ORDERED_DSA-0}
 case $ORDERED_DSA in
   0) exporter_component="exporter-$STACK_RELEASE-default" ;;
-  1) exporter_component="exporter-$STACK_RELEASE-ordered"; orbit_alias+=-ordered ;;
+  1) exporter_component="exporter-$STACK_RELEASE-ordered-v2"; orbit_alias+=-ordered-v2 ;;
   *) die 'ORDERED_DSA must be 0 or 1' ;;
 esac
 checkpoint=("$launcher_python" -IB tools/checkpoint.py --manifest "$manifest")

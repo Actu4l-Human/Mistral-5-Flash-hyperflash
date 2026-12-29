@@ -95,8 +95,28 @@ index cc3ae71..07af8e0 100644
              num_warps=num_warps,
          )
  
+diff --git a/hyperflare_recipes/recipes/mistral5/mtp.py b/hyperflare_recipes/recipes/mistral5/mtp.py
+index e393de2..b728ad0 100644
+--- a/hyperflare_recipes/recipes/mistral5/mtp.py
++++ b/hyperflare_recipes/recipes/mistral5/mtp.py
+@@ -2092,6 +2092,7 @@ class _MTPLane(_MTPCacheWriteLane):
+                     self.selected_positions[:first_end],
+                     self.metadata.cache_lengths[:first_end],
+                     self.selected_positions[:first_end],
+                     context.shards,
+                     gate=gate_tensor,
++                    order_short=self.mode == "decode",
+                 )
+@@ -2576,6 +2577,7 @@ class _MTPLane(_MTPCacheWriteLane):
+                         self.selected_positions[start:end],
+                         self.context.shards,
+                         gate=gate,
++                        order_short=self.mode == "decode",
+                         compiled=self._dcp_merge_compiled,
+                         options=self._dcp_merge_opts,
+                     )
 diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
-index 1520b01..61798a1 100644
+index 1520b01..f654c64 100644
 --- a/hyperflare_recipes/recipes/mistral5/recipe.py
 +++ b/hyperflare_recipes/recipes/mistral5/recipe.py
 @@ -994,9 +994,9 @@ RECIPE = Recipe(
@@ -104,10 +124,10 @@ index 1520b01..61798a1 100644
          _flash_checkpoint("mistral5-flash"),
          _flash_pruned_checkpoint("nemochonk-flash-pruned-mxfp4"),
 -        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4"),
-+        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4-ordered"),
++        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4-ordered-v2"),
          replace(
 -            _flash_pruned_checkpoint("mistral5-flash-unbound"),
-+            _flash_pruned_checkpoint("mistral5-flash-unbound-ordered"),
++            _flash_pruned_checkpoint("mistral5-flash-unbound-ordered-v2"),
              repository=_FLASH_UNBOUND_REPO,
              revision=_FLASH_UNBOUND_REVISION,
              stored_bytes=_FLASH_UNBOUND_STORED_BYTES,
