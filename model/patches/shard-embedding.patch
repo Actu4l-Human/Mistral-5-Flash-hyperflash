@@ -1,0 +1,406 @@
+SPDX-License-Identifier: Apache-2.0
+Adapted for TP2 RoCE from nepenth, hyperflare-blackwell-recipes PR #619 (2af46ee).
+https://github.com/local-inference-lab/hyperflare-blackwell-recipes/pull/619
+
+diff --git a/hyperflare_recipes/recipes/mistral5/bootstrap.py b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+index bc87363..10acb6e 100644
+--- a/hyperflare_recipes/recipes/mistral5/bootstrap.py
++++ b/hyperflare_recipes/recipes/mistral5/bootstrap.py
+@@ -144,6 +144,7 @@ from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_byte
+ from .recipe import (
+     RECIPE,
+     Mistral5Parameters,
++    _FLASH_HIDDEN_SIZE,
+     _overlay_has_global_kv_tap,
+     _overlay_has_mtp_experts,
+     _overlay_sha256,
+@@ -381,6 +382,10 @@ def _collective_runtimes(
+     cleanup: _RankCleanup | None = None,
+ ) -> tuple[object | None, object | None, object | None, object | None]:
+     """Allocate hidden, prefill, vocabulary, and vision collectives for one Mistral 5 rank."""
++    if config.shard_embeddings and (
++        world_size != 2 or group is None or coordinator is None or not coordinator.spans_hosts
++    ):
++        raise ValueError("embed-v1 requires a multi-host TP2 RoCE group")
+     if group is None:
+         return None, None, None, None
+     ipc = None if core_storage is None else core_storage.peer_storage
+@@ -394,6 +399,8 @@ def _collective_runtimes(
+             vocab_gather_rows * (VOCABULARY // world_size) * 4,
+             sample_rows * 256 * 4,
+         )
++        if config.shard_embeddings:
++            gather_bytes = max(gather_bytes, max_tokens * (model_cfg.dim // world_size) * 2)
+         dsa_cfg = getattr(model_cfg, "dsa", None)
+         if config.context_parallel and dsa_cfg is not None:
+             exchange_rows = min(SLICE_ROWS, max_tokens)
+@@ -478,6 +485,7 @@ class PreparationConfig(BasePreparationConfig):
+     hosts: tuple[str, ...] | None = None
+     pages: int | None = None
+     minimum_pages: int | None = None
++    shard_embeddings: bool = False
+ 
+     @property
+     def native_dense_activations(self) -> bool:
+@@ -718,6 +726,8 @@ class PreparationConfig(BasePreparationConfig):
+             or self.speculative_fixed_width not in self.speculative_widths
+         ):
+             raise ValueError("fixed speculative width must belong to the configured widths")
++        if self.shard_embeddings and (len(self.devices) != 2 or not self.hosts or len(set(self.hosts)) != 2):
++            raise ValueError("embed-v1 requires one rank on each of two hosts")
+         validate_host_topology(self.roce_ring, self.roce_chain, self.hosts)
+         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
+         if (
+@@ -1760,6 +1770,8 @@ class _SpeculativeContext:
+             session=session,
+             workspace=workspaces.main,
+             all_reduce=None if self.mtp_collectives is None else self.mtp_collectives.all_reduce,
++            embedding_runtime=runtime,
++            coordinator=coordinator,
+             vocab_all_gather=(
+                 None
+                 if self.mtp_collectives is None or self.vocabulary_parallel
+@@ -2987,6 +2999,12 @@ def prepare_rank(
+     with phase(progress, "Inspect checkpoint"):
+         manifest = inspect_mistral5_checkpoint(snapshot)
+         model_cfg: Mistral5Config = manifest.config
++        if config.shard_embeddings:
++            if (model_cfg.dim != _FLASH_HIDDEN_SIZE or model_cfg.vocab_size != VOCABULARY
++                    or not model_cfg.pruned_expert_hidden_dims):
++                raise ValueError("embed-v1 requires the pruned Mistral 5 Flash checkpoint")
++            model_cfg = replace(model_cfg, shard_embeddings=True)
++            manifest = replace(manifest, config=model_cfg)
+         if config.context > model_cfg.max_position_embeddings:
+             raise ValueError(
+                 f"Mistral 5 context {config.context} exceeds max_position_embeddings "
+diff --git a/hyperflare_recipes/recipes/mistral5/config.py b/hyperflare_recipes/recipes/mistral5/config.py
+index f3a7a71..60c5791 100644
+--- a/hyperflare_recipes/recipes/mistral5/config.py
++++ b/hyperflare_recipes/recipes/mistral5/config.py
+@@ -579,6 +579,7 @@ class Mistral5Config:
+     blocks: tuple[FusedBlockSpec, ...]
+     pack_mxfp4_routed_experts: bool = False
+     pruned_expert_hidden_dims: Mapping[int, int] = MappingProxyType({})
++    shard_embeddings: bool = False
+ 
+     @classmethod
+     def load(cls, snapshot: str | Path) -> Mistral5Config:
+@@ -798,6 +799,13 @@ class Mistral5Config:
+         world = 1 if shard is None else shard.world_size
+         return self.vocab_size // world
+ 
++    def embedding_columns(self, shard: TensorParallelShard) -> tuple[int, int]:
++        if not self.shard_embeddings:
++            return 0, self.dim
++        if shard.world_size != 2 or self.tied_embeddings:
++            raise ValueError("embed-v1 requires an untied TP2 token table")
++        return shard.partition(self.dim, alignment=64)
++
+     def validate_shard(self, shard: TensorParallelShard) -> None:
+         """Verify that every TP-sharded dimension divides evenly with required block alignment."""
+         world = shard.world_size
+diff --git a/hyperflare_recipes/recipes/mistral5/decoder.py b/hyperflare_recipes/recipes/mistral5/decoder.py
+index 494ea31..dbff7f7 100644
+--- a/hyperflare_recipes/recipes/mistral5/decoder.py
++++ b/hyperflare_recipes/recipes/mistral5/decoder.py
+@@ -19,7 +19,7 @@ from hyperflare_recipes.components.dense_epilogues import (
+     SWIGLU_QUANT_MIN_AUTO_ROWS,
+     uses_quantized_dense_activation,
+ )
+-from hyperflare_recipes.components.embedding import PreparedEmbedding
++from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
+ from hyperflare_recipes.components.steering import LayerSteeringV2, project_subspace_steering
+ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
+ from ignition.preparation.scratch import ScratchArena
+@@ -658,6 +658,36 @@ def _steer_residual_update(
+     )
+ 
+ 
++def prepare_token_embedding(
++    config: Mistral5Config, shard, weight: torch.Tensor, ids: torch.Tensor, output: torch.Tensor,
++    *, scratch: torch.Tensor, runtime, coordinator, session, name: str, num_rows=None,
++) -> PreparedEmbedding | PreparedShardedEmbedding:
++    """Bind a full-width BF16 lookup for direct capture by either decoder or MTP."""
++    first, last = config.embedding_columns(shard)
++    width = last - first
++    if weight.shape != (config.vocab_size, width) or weight.dtype != torch.bfloat16:
++        raise ValueError(f"Mistral 5 expected BF16 token table {(config.vocab_size, width)}")
++    if not config.shard_embeddings:
++        return PreparedEmbedding(weight, ids, output, session=session, name=name, num_rows=num_rows)
++
++    from ignition.components import roce
++
++    if (coordinator is None or not coordinator.spans_hosts or not isinstance(runtime, roce.AllReduce)
++            or runtime.group is not coordinator.group or runtime.world_size != shard.world_size
++            or runtime.rank != shard.rank or runtime.device != weight.device):
++        raise ValueError("embed-v1 requires the rank's shared TP2 RoCE runtime")
++    rows = ids.numel()
++    if (ids.device != weight.device or not weight.is_contiguous()
++            or any(t.shape != (rows, config.dim) or t.dtype != torch.bfloat16
++                   or t.device != weight.device or not t.is_contiguous() for t in (scratch, output))):
++        raise ValueError("embed-v1 requires contiguous BF16 storage on the token device")
++    # The mixer input and MTP concat destination are dead until after the gather.
++    # Take a contiguous prefix, not a row-strided column slice or a replay allocation.
++    local = scratch.view(-1, width)[:rows]
++    return PreparedShardedEmbedding(weight, ids, local, output, runtime=runtime, coordinator=coordinator,
++                                    session=session, name=name, num_rows=num_rows)
++
++
+ class PreparedMistral5Decoder:
+     """Prepared Mistral 5 backbone decoder with Shortcut MoE side-stream overlap.
+ 
+@@ -846,10 +876,15 @@ class PreparedMistral5Decoder:
+             raise ValueError("PreparedMistral5Decoder with MXFP8 weights requires mixer_mx and ffn_mx scratch")
+ 
+         # Embedding lookup and pre-warmed 3-stream expansion.
+-        self.embedding = PreparedEmbedding(
++        self.embedding = prepare_token_embedding(
++            config,
++            weights.shard,
+             weights.embedding,
+             metadata.token_ids,
+             self.scratch.embed_out,
++            scratch=self.scratch.mixer_in,
++            runtime=runtime,
++            coordinator=coordinator,
+             session=session,
+             name=f"{name}.embedding",
+             num_rows=metadata.gdp.num_tokens,
+diff --git a/hyperflare_recipes/recipes/mistral5/mtp.py b/hyperflare_recipes/recipes/mistral5/mtp.py
+index e393de2..458f583 100644
+--- a/hyperflare_recipes/recipes/mistral5/mtp.py
++++ b/hyperflare_recipes/recipes/mistral5/mtp.py
+@@ -44,7 +44,6 @@ from b12x.moe import fused_moe
+ from b12x.preparation import PreparationSession, compile_only_launches
+ 
+ from hyperflare_recipes.components.collectives import PreparedAllGather
+-from hyperflare_recipes.components.embedding import PreparedEmbedding
+ from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
+ from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
+ from hyperflare_recipes.components.indexer import PreparedSparseIndexer
+@@ -73,6 +72,7 @@ from .dcp import (
+     prepare_merge_owned_topk,
+     prepare_pack_scores,
+ )
++from .decoder import prepare_token_embedding
+ from .localspark import (
+     LocalMTPPool,
+     MAX_LOCAL_DRAFT_DEPTH,
+@@ -1081,6 +1081,8 @@ class _MTPCacheWriteLane:
+         session: PreparationSession,
+         workspace: ScratchArena,
+         all_reduce: Callable[..., torch.Tensor] | None,
++        embedding_runtime=None,
++        coordinator=None,
+         activation_mode: str,
+         name: str,
+         slot_mapping: torch.Tensor | None = None,
+@@ -1178,8 +1180,9 @@ class _MTPCacheWriteLane:
+             self._index_k_fp8 = None
+             self._index_k_f32 = None
+ 
+-        self.embedding = PreparedEmbedding(
+-            tok_embeddings, self.token_ids, self.embedded, session=session, name=f"{name}.embed"
++        self.embedding = prepare_token_embedding(
++            config, shard, tok_embeddings, self.token_ids, self.embedded, scratch=self.fused_in,
++            runtime=embedding_runtime, coordinator=coordinator, session=session, name=f"{name}.embed",
+         )
+         self.mtp_linear = prepare_projection(
+             self.fused_in,
+@@ -1539,6 +1542,8 @@ class _MTPLane(_MTPCacheWriteLane):
+         session: PreparationSession,
+         workspace: ScratchArena,
+         all_reduce: Callable[..., torch.Tensor] | None,
++        embedding_runtime=None,
++        coordinator=None,
+         activation_mode: str,
+         name: str,
+         context: ContextParallel | None = None,
+@@ -1565,6 +1570,8 @@ class _MTPLane(_MTPCacheWriteLane):
+             session=session,
+             workspace=workspace,
+             all_reduce=all_reduce,
++            embedding_runtime=embedding_runtime,
++            coordinator=coordinator,
+             activation_mode=activation_mode,
+             name=name,
+             slot_mapping=None if self.metadata is None else self.metadata.slot_mapping,
+@@ -2773,6 +2780,8 @@ class PreparedMistral5MTP:
+         session: PreparationSession | None = None,
+         workspace: ScratchArena | None = None,
+         all_reduce: Callable[..., torch.Tensor] | None = None,
++        embedding_runtime=None,
++        coordinator=None,
+         vocab_all_gather: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+         sample_fn: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+         activation_mode: str = "auto",
+@@ -2910,6 +2919,8 @@ class PreparedMistral5MTP:
+                 session=active_session,
+                 workspace=self.workspace,
+                 all_reduce=all_reduce,
++                embedding_runtime=embedding_runtime,
++                coordinator=coordinator,
+                 activation_mode=activation_mode,
+                 name=lane_name,
+                 context=context,
+@@ -2930,6 +2941,8 @@ class PreparedMistral5MTP:
+                 session=active_session,
+                 workspace=self.workspace,
+                 all_reduce=all_reduce,
++                embedding_runtime=embedding_runtime,
++                coordinator=coordinator,
+                 activation_mode=activation_mode,
+                 name=f"{name}.prefill",
+             )
+@@ -2951,6 +2964,8 @@ class PreparedMistral5MTP:
+                 session=active_session,
+                 workspace=self.workspace,
+                 all_reduce=all_reduce,
++                embedding_runtime=embedding_runtime,
++                coordinator=coordinator,
+                 activation_mode=activation_mode,
+                 name=f"{name}.prefill",
+                 context=context,
+@@ -2972,6 +2987,8 @@ class PreparedMistral5MTP:
+                 session=active_session,
+                 workspace=self.workspace,
+                 all_reduce=all_reduce,
++                embedding_runtime=embedding_runtime,
++                coordinator=coordinator,
+                 activation_mode=activation_mode,
+                 name=lane_name,
+                 buffers=shared_absorb_buffers.rows(cap),
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index 1520b01..edb9dd1 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -144,6 +144,13 @@ def _is_prequantized_mxfp8_checkpoint(checkpoint: Checkpoint | None) -> bool:
+     return checkpoint is not None and checkpoint.repository in (_FLASH_PRUNED_REPO, _FLASH_UNBOUND_REPO)
+ 
+ 
++def _shard_embeddings(checkpoint: Checkpoint | None) -> bool:
++    return (
++        checkpoint is not None and checkpoint.alias.endswith("-embed-v1")
++        and _is_prequantized_mxfp8_checkpoint(checkpoint)
++    )
++
++
+ def _is_flash_checkpoint(checkpoint: Checkpoint | None) -> bool:
+     return checkpoint is not None and (
+         checkpoint.repository == _FLASH_REPO or _is_prequantized_mxfp8_checkpoint(checkpoint)
+@@ -733,6 +740,8 @@ class Mistral5Parameters(RecipeParameters):
+ 
+     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+         sizes = super().filter_world_sizes(world_sizes, context)
++        if _shard_embeddings(context.checkpoint):
++            sizes = tuple(size for size in sizes if size == 2)
+         if _is_prequantized_mxfp8_checkpoint(context.checkpoint):
+             sizes = tuple(size for size in sizes if _gdp_mxfp8_supported(size, context.checkpoint))
+         if _is_flash_checkpoint(context.checkpoint) and not self.tiered_moe_offload.enabled:
+@@ -742,6 +751,12 @@ class Mistral5Parameters(RecipeParameters):
+ 
+     def validate(self, context: ParameterContext) -> None:
+         super().validate(context)
++        if _shard_embeddings(context.checkpoint) and (
++            not self.multi_host or context.world_size not in (None, 2)
++            or any(size != 2 for size in context.tp_sizes)
++            or any(gpu.capability != (12, 1) for gpu in context.gpus)
++        ):
++            raise UsageError("embed-v1 requires two SM121 ranks on separate hosts")
+         if self.steering_sidecar is not None:
+             sidecar_path = Path(self.steering_sidecar).expanduser()
+             if not sidecar_path.is_file():
+@@ -821,6 +836,8 @@ class Mistral5Parameters(RecipeParameters):
+ 
+     def manifest_parameters(self, context: ParameterContext):
+         entries = super().manifest_parameters(context)
++        if _shard_embeddings(context.checkpoint):
++            entries.append(("mistral5.embedding_layout", ParameterScope.TARGET_WEIGHT, "col_shard"))
+         if self.steering_sidecar is not None:
+             # Weight reuse compares target parameters independently of the forward cache.
+             path = Path(self.steering_sidecar).expanduser()
+@@ -947,6 +964,7 @@ def prepare(
+         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
+     config = PreparationConfig(
+         **prep_kwargs,
++        shard_embeddings=_shard_embeddings(plan.checkpoint),
+         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
+         hosts=None if ranks is None else ranks.hosts,
+     )
+@@ -994,9 +1012,9 @@ RECIPE = Recipe(
+         _flash_checkpoint("nemochonk-flash"),
+         _flash_checkpoint("mistral5-flash"),
+         _flash_pruned_checkpoint("nemochonk-flash-pruned-mxfp4"),
+-        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4"),
++        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4-embed-v1"),
+         replace(
+-            _flash_pruned_checkpoint("mistral5-flash-unbound"),
++            _flash_pruned_checkpoint("mistral5-flash-unbound-embed-v1"),
+             repository=_FLASH_UNBOUND_REPO,
+             revision=_FLASH_UNBOUND_REVISION,
+             stored_bytes=_FLASH_UNBOUND_STORED_BYTES,
+diff --git a/hyperflare_recipes/recipes/mistral5/weights.py b/hyperflare_recipes/recipes/mistral5/weights.py
+index 898d488..479cc9f 100644
+--- a/hyperflare_recipes/recipes/mistral5/weights.py
++++ b/hyperflare_recipes/recipes/mistral5/weights.py
+@@ -718,9 +718,10 @@ def planned_shard_shapes(
+     dense_inter = config.hidden_dim // world
+     shared_inter = moe.shared_intermediate_dim // world
+     expert_inter = config.local_expert_intermediate_for_block(block_idx, shard)
++    first, last = config.embedding_columns(shard)
+ 
+     return {
+-        "embedding": (config.vocab_size, config.dim),
++        "embedding": (config.vocab_size, last - first),
+         "lm_head": (config.vocab_size // world, config.dim),
+         "norm": (config.dim,),
+         "readout_logit": (config.wide_residual.num_residuals,),
+@@ -1115,17 +1116,21 @@ class Mistral5WeightLoader(DirectWeightLoader):
+         )
+ 
+     def load_embeddings(self, *, temporary: bool = False) -> torch.Tensor:
++        name = "tok_embeddings.weight"
++        entry = self.manifest.tensors[name]
++        if entry.dtype != "BF16" or entry.shape != (self.config.vocab_size, self.config.dim):
++            raise CheckpointError("Mistral 5 requires a full BF16 token embedding table")
++        first, last = self.config.embedding_columns(self.shard)
++        extent = (slice(None), slice(first, last)) if self.config.shard_embeddings else None
+         if self.host_allocator is not None and not temporary:
+             from ignition.preparation import provenance
+ 
+-            name = "tok_embeddings.weight"
+-            entry = self.manifest.tensors[name]
+             shard_path = self.manifest.snapshot / entry.shard
+             if shard_path.is_file():
+                 from safetensors import safe_open
+ 
+                 with safe_open(str(shard_path), framework="pt", device="cpu") as handle:
+-                    cpu_tensor = handle.get_tensor(name)
++                    cpu_tensor = handle.get_tensor(name) if extent is None else handle.get_slice(name)[extent]
+                 region = self.host_allocator(name, tuple(cpu_tensor.shape), cpu_tensor.dtype)
+                 region.host_view.copy_(cpu_tensor)
+                 del cpu_tensor
+@@ -1134,6 +1139,8 @@ class Mistral5WeightLoader(DirectWeightLoader):
+             else:
+                 self._require_open()
+                 source = self._sources[name]
++                if extent is not None:
++                    source = source[extent]
+                 region = self.host_allocator(name, tuple(source.shape), source.dtype)
+                 dest = region.device_view
+                 self._copy(dest, source)
+@@ -1141,12 +1148,12 @@ class Mistral5WeightLoader(DirectWeightLoader):
+             provenance.record(
+                 dest,
+                 tensor_name=name,
+-                ranges=provenance.ranges_of(None, tuple(dest.shape)),
++                ranges=provenance.ranges_of(extent, entry.shape),
+                 packing=str(dest.dtype).removeprefix("torch."),
+             )
+             self.mapped_host_bytes += int(region.nbytes)
+             return dest
+-        return self.load_tensor("tok_embeddings.weight", temporary=temporary)
++        return self.load_tensor(name, extent=extent, temporary=temporary)
+ 
+     def load_readout(self, *, temporary: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+         read_logit = self._load_fp32_vector("wide_residual_readout.read_logit", temporary=temporary)
