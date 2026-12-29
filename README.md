@@ -86,4 +86,7 @@ VISION=0 PARALLEL=1 PREFILL_CHUNK_SIZE=512 CONTEXT=8192 MTP_DRAFT_TOKENS=5 ORBIT
 ```
 
 Use `python3 -IB model/qualify.py vision`, `python3 -IB model/qualify.py parallel` or `python3 -IB model/qualify.py decode` against the appropriate local profile. The probes expect an unauthenticated loopback API on port 8888. Use `python3 -IB model/quality.py` for the matched text and tool prompts. Treat the replies as untrusted data. The probes do not execute model-generated programs or tool calls.
+
+For the five-seed vision comparison, use [the expanded benchmark](BENCHMARKS.md#vision-accuracy-comparison). It tests colors, shapes, counting, relative positions, OCR, synthetic screenshots and photographs. The [color diagnostics](BENCHMARKS.md#color-diagnostics) add intensity sweeps, gradients, scenes, swatches, two photographs of blue objects and a lossless 48-image resolution panel. Sampling overrides require a core that explicitly supports them. The quick `vision` probe remains an exact-answer smoke test.
+
 The regular launcher never changes `vm.min_free_kbytes`. On the test machines, kernel tuning required a temporary operator-approved reserve adjustment during export only. See the qualification notes before planning another export.
