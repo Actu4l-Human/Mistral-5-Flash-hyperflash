@@ -11,6 +11,8 @@ def core_marker(parallel, env):
         suffix += '-no-compile'
     if env['PACK_LM_HEAD'] == '1':
         suffix += '-bf12'
+    if env.get('ORDERED_DSA') == '1':
+        suffix += '-ordered-dsa'
     name = f"core-{env['FLARE_PROFILE']}-{env['STACK_RELEASE']}-{env['PINNED_REVISION']}"
     return Path(env['STATE_DIR']) / f'{name}-tp2-mtp{mtp}-v{vision}{suffix}.path'
 

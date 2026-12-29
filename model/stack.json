@@ -27,12 +27,17 @@
   "exporter": {
     "lock": "model/uv.lock",
     "engine_patches": ["patches/hyperflare-prepare-deps.patch"],
-    "variants": {"default": ["model/patches/unbound-tp2.patch"]},
+    "variants": {
+      "default": ["model/patches/unbound-tp2.patch"],
+      "ordered": ["model/patches/unbound-tp2.patch", "model/patches/ordered-dsa.patch"]
+    },
     "import_check": ["flare_heliopause", "hyperflare_recipes", "ignition", "huggingface_hub"]
   },
+  "deferred_inputs": ["model/patches/ordered-dsa.patch"],
   "inputs": {
     "patches/hyperflare-prepare-deps.patch": "9bdfbf21e5b88854f6fbfea3e6a803066ac3ae1a3e350bb21424afd8562fe78b",
     "model/patches/unbound-tp2.patch": "443a14be0824fcee051c6d21fa1980491d6e0e8f1b8e926652024941e6905616",
+    "model/patches/ordered-dsa.patch": "a1be3019d24818ac5a29115591ae9d56592c3f9872fac0fd6980602c4d8d7151",
     "model/uv.lock": "b22c81534052dd320deb1cb244ea75b2aaeb27b90f810a95bd89e08efb124b2c"
   }
 }

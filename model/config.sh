@@ -5,6 +5,12 @@ case $FLARE_PROFILE in
   control) manifest=model/control.json; orbit_alias=mistral5-flash-pruned-mxfp4 ;;
   *) die 'FLARE_PROFILE must be unbound or control' ;;
 esac
+export ORDERED_DSA=${ORDERED_DSA-0}
+case $ORDERED_DSA in
+  0) exporter_component="exporter-$STACK_RELEASE-default" ;;
+  1) exporter_component="exporter-$STACK_RELEASE-ordered"; orbit_alias+=-ordered ;;
+  *) die 'ORDERED_DSA must be 0 or 1' ;;
+esac
 checkpoint=("$launcher_python" -IB tools/checkpoint.py --manifest "$manifest")
 {
   IFS= read -r PINNED_MODEL
@@ -47,4 +53,3 @@ if [[ ${1:-} != start ]]; then
   CORE_MARKER=$("$launcher_python" -IB model/launch.py) || die 'cannot resolve core marker'
   export CORE_MARKER
 fi
-exporter_component="exporter-$STACK_RELEASE-default"

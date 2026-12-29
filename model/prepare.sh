@@ -43,5 +43,7 @@ model_verify_assets() {
 }
 
 model_kernel_cache() {
-  printf 'kernels-%s-tp2\n' "${STACK_RELEASE//./}"
+  local suffix=
+  if [[ $ORDERED_DSA == 1 ]]; then suffix=-ordered; fi
+  printf 'kernels-%s-tp2%s\n' "${STACK_RELEASE//./}" "$suffix"
 }

@@ -1,0 +1,113 @@
+diff --git a/hyperflare_recipes/recipes/mistral5/attention.py b/hyperflare_recipes/recipes/mistral5/attention.py
+index fb7731e..1ad4aea 100644
+--- a/hyperflare_recipes/recipes/mistral5/attention.py
++++ b/hyperflare_recipes/recipes/mistral5/attention.py
+@@ -710,6 +710,7 @@ class PreparedDSAIndexer:
+                 scratch.selected_positions[:first_end],
+                 context.shards,
+                 gate=gate_tensor,
++                order_short=self.mode == "decode",
+             )
+ 
+         self._functional_mode = False
+@@ -809,6 +810,7 @@ class PreparedDSAIndexer:
+                     merged[start:end],
+                     self.context.shards,
+                     gate=gate,
++                    order_short=self.mode == "decode",
+                     compiled=self._merge_compiled,
+                     options=self._merge_options,
+                 )
+@@ -847,6 +849,7 @@ class PreparedDSAIndexer:
+                 self.scratch.selected_positions[start:end],
+                 self.context.shards,
+                 gate=gate,
++                order_short=self.mode == "decode",
+                 compiled=self._merge_compiled,
+                 options=self._merge_options,
+             )
+@@ -1556,6 +1559,7 @@ class PreparedSparseMQA:
+                     selected[start_i:end_i],
+                     self.context.shards,
+                     gate=gate,
++                    order_short=self.mode == "decode",
+                     compiled=self.indexer._merge_compiled,
+                     options=self.indexer._merge_options,
+                 )
+diff --git a/hyperflare_recipes/recipes/mistral5/dcp.py b/hyperflare_recipes/recipes/mistral5/dcp.py
+index cc3ae71..07af8e0 100644
+--- a/hyperflare_recipes/recipes/mistral5/dcp.py
++++ b/hyperflare_recipes/recipes/mistral5/dcp.py
+@@ -159,6 +159,7 @@ def _merge_owned_topk_kernel(
+     WORLD: tl.constexpr,
+     TOPK: tl.constexpr,
+     HAS_GATE: tl.constexpr,
++    ORDER_SHORT: tl.constexpr,
+ ):
+     """Merge ``WORLD`` rank score lists into the exact global top-``TOPK`` and compact this rank's owned indices.
+ 
+@@ -169,6 +170,13 @@ def _merge_owned_topk_kernel(
+     """
+     if HAS_GATE:
+         if tl.load(gate_ptr) == 0:
++            if ORDER_SHORT:
++                row = tl.program_id(0).to(tl.int64)
++                cols = tl.arange(0, TOPK)
++                selected = tl.load(own_indices_ptr + row * own_stride + cols)
++                # Unsigned order puts -1 padding after every valid local ID.
++                ordered = tl.sort(selected.to(tl.uint32, bitcast=True))
++                tl.store(out_indices_ptr + row * out_stride + cols, ordered.to(tl.int32, bitcast=True))
+             return
+     row = tl.program_id(0).to(tl.int64)
+     rank = tl.load(rank_ptr).to(tl.int32)
+@@ -317,6 +325,7 @@ def prepare_merge_owned_topk(
+     shards: ContextShards,
+     *,
+     gate: torch.Tensor | None = None,
++    order_short: bool = False,
+ ):
+     if shards.world not in (2, 4):
+         raise ValueError(f"Mistral 5 DCP merge supports world sizes 2 and 4, got {shards.world}")
+@@ -324,7 +333,9 @@ def prepare_merge_owned_topk(
+     rows, topk = int(out_indices.shape[0]), int(out_indices.shape[1])
+     num_warps = 8 if shards.world == 2 else 16
+     gate_arg = local_lens if gate is None else gate
+-    options = dict(WORLD=shards.world, TOPK=topk, HAS_GATE=gate is not None, num_warps=num_warps)
++    options = dict(
++        WORLD=shards.world, TOPK=topk, HAS_GATE=gate is not None, ORDER_SHORT=order_short, num_warps=num_warps
++    )
+     compiled = prepare_triton(
+         _merge_owned_topk_kernel,
+         (
+@@ -352,6 +363,7 @@ def merge_owned_topk(
+     shards: ContextShards,
+     *,
+     gate: torch.Tensor | None = None,
++    order_short: bool = False,
+     compiled=None,
+     options: dict | None = None,
+ ) -> None:
+@@ -383,6 +395,7 @@ def merge_owned_topk(
+             WORLD=shards.world,
+             TOPK=topk,
+             HAS_GATE=gate is not None,
++            ORDER_SHORT=order_short,
+             num_warps=num_warps,
+         )
+ 
+diff --git a/hyperflare_recipes/recipes/mistral5/recipe.py b/hyperflare_recipes/recipes/mistral5/recipe.py
+index 1520b01..61798a1 100644
+--- a/hyperflare_recipes/recipes/mistral5/recipe.py
++++ b/hyperflare_recipes/recipes/mistral5/recipe.py
+@@ -994,9 +994,9 @@ RECIPE = Recipe(
+         _flash_checkpoint("nemochonk-flash"),
+         _flash_checkpoint("mistral5-flash"),
+         _flash_pruned_checkpoint("nemochonk-flash-pruned-mxfp4"),
+-        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4"),
++        _flash_pruned_checkpoint("mistral5-flash-pruned-mxfp4-ordered"),
+         replace(
+-            _flash_pruned_checkpoint("mistral5-flash-unbound"),
++            _flash_pruned_checkpoint("mistral5-flash-unbound-ordered"),
+             repository=_FLASH_UNBOUND_REPO,
+             revision=_FLASH_UNBOUND_REVISION,
+             stored_bytes=_FLASH_UNBOUND_STORED_BYTES,
